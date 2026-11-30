@@ -123,10 +123,15 @@ impl JournaledControlPlane {
     /// Opening it here would apply later mutations to a blank in-memory plane
     /// and append them after history that this instance did not replay.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
-        let journal = JournalWriter::open(path)?;
+        let path = path.as_ref();
+        let mut journal = JournalWriter::open(path)?;
+        // Reject anything that is not an empty journal before changing it.
+        // A nonempty file keeps its mode and bytes.
+        journal.ensure_regular()?;
         if journal.len()? != 0 {
             return Err(JournalError::NotEmpty);
         }
+        journal.seal_private(path)?;
         Ok(Self {
             core: ControlPlane::new(),
             journal,
@@ -138,15 +143,20 @@ impl JournaledControlPlane {
     /// Replays complete records from the journal. A torn frame remains an
     /// error. After an indeterminate append, do not infer the operation's
     /// result from the previous instance's in-memory state.
+    ///
+    /// The file is opened once. A metadata or read error is returned; it is
+    /// not treated as an empty history. Permissions are changed only after
+    /// the history replays. On Unix that change replaces a group- or
+    /// other-accessible inode instead of calling `chmod` on it.
     pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalEvent>), JournalError> {
-        // One handle creates the file when it is absent, replays that same
-        // descriptor, and keeps it for later appends. A metadata or read error
-        // is returned; it is not treated as an empty history.
+        let path = path.as_ref();
         let mut journal = JournalWriter::open(path)?;
+        journal.ensure_regular()?;
         let events = journal.read_replay()?;
         let mut core = ControlPlane::new();
         let mut outstanding = BTreeMap::new();
         replay_events(&mut core, &mut outstanding, &events)?;
+        journal.seal_private(path)?;
         Ok((
             Self {
                 core,
@@ -341,18 +351,19 @@ impl JournalWriter {
             fs::create_dir_all(parent)?;
         }
         let mut options = OpenOptions::new();
-        // Read and write on one handle, then seek to EOF before each append.
-        // Windows append mode does not grant FILE_WRITE_DATA, so `set_len`
-        // cannot roll a partial record back and the writer poisons a file
-        // that is still writable.
+        // Unix keeps O_APPEND so an append-only inode (chattr +a) can be
+        // recovered and truncated with `set_len`. Windows append mode does
+        // not grant FILE_WRITE_DATA, so that build uses a read/write handle
+        // and seeks to EOF before each record.
         options.read(true).write(true).create(true);
-        // Records hold tenant request arguments and principal IDs: create the
-        // file owner-only from the start, not at the process umask.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        {
+            options.append(true);
+            // Records hold tenant request arguments and principal IDs: create
+            // the file owner-only from the start, not at the process umask.
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
         let mut file = options.open(path)?;
-        #[cfg(unix)]
-        owner_only(&file)?;
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
@@ -366,6 +377,27 @@ impl JournalWriter {
 
     fn len(&self) -> Result<u64, JournalError> {
         Ok(self.file.metadata()?.len())
+    }
+
+    fn ensure_regular(&self) -> Result<(), JournalError> {
+        if !self.file.metadata()?.is_file() {
+            return Err(io::Error::other("journal is not a regular file").into());
+        }
+        Ok(())
+    }
+
+    /// Length used to decide whether recovery has a history.
+    ///
+    /// The metadata lookup runs first. A test may replace that result with an
+    /// injected error, and the caller propagates it with `?` in the same
+    /// decision that treats a length of zero as an empty history.
+    fn recovery_len(&self) -> Result<u64, JournalError> {
+        let looked_up = self.file.metadata().map(|metadata| metadata.len());
+        #[cfg(test)]
+        if INJECT_METADATA_FAILURE.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("injected metadata failure").into());
+        }
+        Ok(looked_up?)
     }
 
     fn append(&mut self, event: &JournalEvent) -> Result<(), JournalError> {
@@ -391,6 +423,8 @@ impl JournalWriter {
     }
 
     fn write_record(&mut self, record: &[u8]) -> Result<(), JournalError> {
+        // O_APPEND supplies the offset on Unix. Windows seeks.
+        #[cfg(not(unix))]
         self.file.seek(SeekFrom::End(0))?;
         #[cfg(test)]
         if let Some(partial) = self.faults.partial_write.take() {
@@ -465,17 +499,70 @@ impl JournalWriter {
 
     fn read_replay(&mut self) -> Result<Vec<JournalEvent>, JournalError> {
         self.file.seek(SeekFrom::Start(0))?;
-        #[cfg(test)]
-        if INJECT_METADATA_FAILURE.with(|flag| flag.replace(false)) {
-            return Err(io::Error::other("injected metadata failure").into());
-        }
-        let events = if self.file.metadata()?.len() == 0 {
+        let len = self.recovery_len()?;
+        let events = if len == 0 {
             Vec::new()
         } else {
             read_events(&mut self.file)?
         };
         self.file.seek(SeekFrom::End(0))?;
         Ok(events)
+    }
+
+    /// Accept this descriptor for later appends.
+    ///
+    /// On Unix, a group- or other-accessible inode is not chmod'd: callers
+    /// who opened it earlier would keep reading new records. The validated
+    /// bytes are copied to a new mode `0600` inode created with `O_EXCL` in
+    /// the same directory, fsynced, and renamed over `path`. The directory
+    /// is then fsynced. The original inode receives nothing further.
+    fn seal_private(&mut self, path: &Path) -> Result<(), JournalError> {
+        #[cfg(unix)]
+        {
+            self.migrate_if_shared(path)?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn migrate_if_shared(&mut self, path: &Path) -> Result<(), JournalError> {
+        use std::os::unix::fs::PermissionsExt;
+        if self.file.metadata()?.permissions().mode() & 0o077 == 0 {
+            return Ok(());
+        }
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
+        let tmp_path = parent.join(migration_name(file_name));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true).append(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut fresh = options.open(&tmp_path)?;
+        if let Err(err) = copy_validated_journal(&mut self.file, &mut fresh) {
+            drop(fresh);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        fresh.seek(SeekFrom::End(0))?;
+        if fresh.metadata()?.permissions().mode() & 0o077 != 0 {
+            drop(fresh);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::other("replacement journal is not owner-only").into());
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            drop(fresh);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        self.file = fresh;
+        File::open(parent)?.sync_all()?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -489,18 +576,39 @@ impl JournalWriter {
 }
 
 #[cfg(unix)]
-fn owner_only(file: &File) -> Result<(), JournalError> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = file.metadata()?.permissions();
-    if permissions.mode() & 0o077 != 0 {
-        let mut tightened = permissions;
-        tightened.set_mode(0o600);
-        file.set_permissions(tightened)?;
+fn migration_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".{}.{n}", std::process::id()));
+    name
+}
+
+#[cfg(unix)]
+fn copy_validated_journal(source: &mut File, destination: &mut File) -> Result<(), JournalError> {
+    source.seek(SeekFrom::Start(0))?;
+    let mut original = Vec::new();
+    source.read_to_end(&mut original)?;
+    if !original.is_empty() {
+        destination.write_all(&original)?;
+    }
+    destination.sync_all()?;
+    destination.seek(SeekFrom::Start(0))?;
+    let mut copied = Vec::new();
+    destination.read_to_end(&mut copied)?;
+    if copied != original {
+        return Err(io::Error::other("migrated journal bytes did not match").into());
+    }
+    if !original.is_empty() {
+        let mut cursor = io::Cursor::new(copied);
+        let _ = read_events(&mut cursor)?;
     }
     Ok(())
 }
 
-fn read_events(file: &mut File) -> Result<Vec<JournalEvent>, JournalError> {
+fn read_events(file: &mut impl Read) -> Result<Vec<JournalEvent>, JournalError> {
     // A torn header is a torn first append (UnexpectedEof, like a torn
     // record); any other header is not this format.
     let mut header = [0_u8; 4];
@@ -1255,5 +1363,37 @@ mod tests {
             Err(JournalError::Replay(Error::SessionExists))
         ));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_and_open_descriptors_have_o_append() {
+        use std::os::unix::io::AsRawFd;
+        let path = temp_path("append-flag");
+        let (recovered, _) = JournaledControlPlane::recover(&path).unwrap();
+        assert!(
+            descriptor_has_o_append(recovered.journal.file.as_raw_fd()),
+            "recover descriptor is not O_APPEND"
+        );
+        drop(recovered);
+        let opened = JournaledControlPlane::open(&path).unwrap();
+        assert!(
+            descriptor_has_o_append(opened.journal.file.as_raw_fd()),
+            "open descriptor is not O_APPEND"
+        );
+        drop(opened);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn descriptor_has_o_append(fd: std::os::unix::io::RawFd) -> bool {
+        // proc(5): fdinfo `flags` is the octal file status flags from F_GETFL.
+        const O_APPEND: u32 = 0o2000;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let flags = info.lines().find_map(|line| {
+            let rest = line.strip_prefix("flags:")?;
+            u32::from_str_radix(rest.trim(), 8).ok()
+        });
+        flags.is_some_and(|flags| flags & O_APPEND != 0)
     }
 }

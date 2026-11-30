@@ -592,8 +592,9 @@ fn new_journal_files_are_owner_only() {
 
 #[cfg(unix)]
 #[test]
-fn precreated_group_readable_journal_is_tightened_before_append() {
-    use std::os::unix::fs::PermissionsExt;
+fn permissive_journal_is_migrated_before_append() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let path =
         std::env::temp_dir().join(format!("openquick-mode-precreated-{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -601,28 +602,91 @@ fn precreated_group_readable_journal_is_tightened_before_append() {
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o644);
     std::fs::set_permissions(&path, perms).unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
+    let original = std::fs::File::open(&path).unwrap();
+    let original_ino = original.metadata().unwrap().ino();
     let mut plane = JournaledControlPlane::open(&path).unwrap();
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "open left mode {mode:o}");
+    let migrated = std::fs::metadata(&path).unwrap();
+    assert_eq!(migrated.permissions().mode() & 0o777, 0o600);
+    assert_ne!(
+        migrated.ino(),
+        original_ino,
+        "open chmod'd the shared inode instead of replacing it"
+    );
+    assert_eq!(original.metadata().unwrap().ino(), original_ino);
+    assert_eq!(original.metadata().unwrap().len(), 0);
     let session = scope("tenant-1", "session-1");
     plane.create_session(session.clone()).unwrap();
+    assert_eq!(
+        original.metadata().unwrap().len(),
+        0,
+        "the original inode received the new session"
+    );
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
     drop(plane);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "append left mode {mode:o}");
+    drop(original);
 
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes).unwrap();
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o644);
     std::fs::set_permissions(&path, perms).unwrap();
-    let (plane, events) = JournaledControlPlane::recover(&path).unwrap();
-    assert_eq!(events, vec![JournalEvent::CreateSession(session)]);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "recover left mode {mode:o}");
+    let mut original = std::fs::File::open(&path).unwrap();
+    let original_ino = original.metadata().unwrap().ino();
+    let original_len = original.metadata().unwrap().len();
+    let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(session.clone())]);
+    let migrated = std::fs::metadata(&path).unwrap();
+    assert_eq!(migrated.permissions().mode() & 0o777, 0o600);
+    assert_ne!(migrated.ino(), original_ino);
+    assert_eq!(original.metadata().unwrap().len(), original_len);
+    let other = scope("tenant-1", "session-2");
+    plane.create_session(other.clone()).unwrap();
+    assert_eq!(original.metadata().unwrap().len(), original_len);
+    original.seek(SeekFrom::Start(0)).unwrap();
+    let mut stale = Vec::new();
+    original.read_to_end(&mut stale).unwrap();
+    assert_eq!(stale, bytes);
     drop(plane);
+    drop(original);
+    let (plane, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            JournalEvent::CreateSession(session),
+            JournalEvent::CreateSession(other),
+        ]
+    );
+    drop(plane);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_file_keeps_its_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let path = std::env::temp_dir().join(format!("openquick-mode-rejected-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, b"not a journal").unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    let before = std::fs::metadata(&path).unwrap();
+    assert!(matches!(
+        JournaledControlPlane::open(&path),
+        Err(JournalError::NotEmpty)
+    ));
+    let after_open = std::fs::metadata(&path).unwrap();
+    assert_eq!(after_open.permissions().mode() & 0o777, 0o755);
+    assert_eq!(after_open.ino(), before.ino());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a journal");
+
+    assert!(matches!(
+        JournaledControlPlane::recover(&path),
+        Err(JournalError::InvalidFormat)
+    ));
+    let after_recover = std::fs::metadata(&path).unwrap();
+    assert_eq!(after_recover.permissions().mode() & 0o777, 0o755);
+    assert_eq!(after_recover.ino(), before.ino());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a journal");
     std::fs::remove_file(&path).unwrap();
 }

@@ -9,15 +9,21 @@ strace's terminal record. prlimit64 is a read only when its new-limit pointer
 is NULL. strace runs with --kill-on-exit and start_new_session, so a reparented
 tracee dies when the tracer is killed. Popen.communicate reads both pipes and
 checks the deadline on every pass. On timeout or interrupt the observer
-SIGKILLs the tracer's process group and does one bounded wait. If that signal
-or that wait fails, it prints one warning and raises the original exception
-again. Output already collected is kept when a timeout's cleanup finishes. A
-child that has left the group is not signaled. A child strace has forked but
-not yet attached is killed only by that group signal. If communicate or
-Popen.wait reaps the tracer before killpg, a later killpg addresses that
-numeric process-group id, which the kernel may already have reused. PID
-numbers recovered from trace files are not signaled. Executables are
-staged outside the evidence directory on a filesystem that allows execution.
+SIGKILLs the tracer's process group and does one bounded wait. If the signal
+fails or the wait times out, it prints one warning and raises the original
+exception again. Any other error from that wait propagates in place of the
+timeout or interrupt. Output already collected is kept when a timeout's
+cleanup finishes. If the following drain times out, the pipes are closed and
+the partial stdout and stderr carried by that exception are kept. A child
+that has left the group is not signaled. A child strace has forked but not
+yet attached is killed only by that group signal. If communicate reaps the
+tracer just before a KeyboardInterrupt surfaces, or Popen.wait reaps it
+before killpg, a later killpg uses that numeric process-group id, which the
+kernel may already have reused. If group signaling is denied but direct
+signaling is allowed, cleanup warns and waits, and the tracer can keep
+running. PID numbers recovered from trace files are not signaled.
+Executables are staged outside the evidence directory on a filesystem that
+allows execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
 unsupported configuration. The private copy keeps the source permission bits
@@ -216,7 +222,8 @@ def stop_observation(process, timeout):
     start_new_session made this PID the process-group leader. The caller has
     not reaped it, except where Popen.communicate already waited for a
     KeyboardInterrupt. A child that has left the group is not signaled.
-    Returns one warning when the signal or the wait fails, else None.
+    A failed signal or a wait that times out returns one warning. Any other
+    error from the wait propagates.
     """
     warning = None
     try:
@@ -236,10 +243,12 @@ def collect_observation(process, timeout):
 
     communicate checks the deadline on every pass, including while a pipe
     stays readable, and keeps bytes already read. On timeout or interrupt,
-    SIGKILL the process group and wait once. A failed signal or wait is
-    printed, and the original exception is raised again. A timeout whose
-    cleanup finishes returns the bytes from a second communicate, which the
-    standard library documents as not losing output.
+    SIGKILL the process group and wait once. A failed signal or a wait that
+    times out is printed, and the original exception is raised again. A
+    timeout whose cleanup finishes returns the bytes from a second
+    communicate. If a descendant still holds a pipe, that drain times out
+    too: the pipes are closed and the partial stdout and stderr from that
+    exception are returned.
     """
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -249,7 +258,11 @@ def collect_observation(process, timeout):
             close_pipes(process)
             print(warning, file=sys.stderr)
             raise
-        stdout, stderr = process.communicate(timeout=timeout)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            close_pipes(process)
+            return True, expired.stdout or b"", expired.stderr or b""
         return True, stdout or b"", stderr or b""
     except KeyboardInterrupt:
         warning = stop_observation(process, timeout)

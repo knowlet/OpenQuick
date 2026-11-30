@@ -868,17 +868,98 @@ class TerminationTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        real_wait = proc.wait
+        saw_wait_timeout = False
+
+        def wait(timeout=None):
+            nonlocal saw_wait_timeout
+            try:
+                return real_wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(proc.stderr.closed)
+                saw_wait_timeout = True
+                raise
+
         try:
-            timed_out, stdout, stderr = verify_offline.collect_observation(proc, 0.4)
+            with mock.patch.object(proc, "wait", side_effect=wait):
+                timed_out, stdout, stderr = verify_offline.collect_observation(proc, 0.4)
+            self.assertTrue(saw_wait_timeout)
             self.assertTrue(timed_out)
             self.assertIn(b"kept-out", stdout)
             self.assertIn(b"kept-err", stderr)
             self.assertIsNotNone(proc.returncode)
             self.assertFalse(alive(proc.pid))
         finally:
+            verify_offline.close_pipes(proc)
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
+
+    def test_held_writer_returns_partial_output_on_timeout(self):
+        script = (
+            "import os, sys, time\n"
+            "sys.stdout.write('kept-out')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('kept-err')\n"
+            "sys.stderr.flush()\n"
+            "report = int(sys.argv[1])\n"
+            "if os.fork() == 0:\n"
+            "    os.setsid()\n"
+            "    os.close(2)\n"
+            "    os.write(report, str(os.getpid()).encode() + b'\\n')\n"
+            "    os.close(report)\n"
+            "    time.sleep(60)\n"
+            "os.close(report)\n"
+            "os._exit(0)\n"
+        )
+        read_fd, write_fd = os.pipe()
+        proc = None
+        child = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script, str(write_fd)],
+                pass_fds=(write_fd,),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            os.close(write_fd)
+            write_fd = -1
+            readable, _, _ = select.select([read_fd], [], [], 5)
+            self.assertTrue(readable)
+            child = int(os.read(read_fd, 64).split()[0])
+            os.close(read_fd)
+            read_fd = -1
+            self.assertNotEqual(os.getpgid(child), proc.pid)
+            self.assertTrue(alive(child))
+            deadline = time.monotonic() + 5
+            while verify_offline.task_state(proc.pid) not in {"Z", "X"}:
+                self.assertLess(time.monotonic(), deadline)
+                select.select([], [], [], 0.01)
+            timed_out, stdout, stderr = verify_offline.collect_observation(proc, 0.4)
+            self.assertTrue(timed_out)
+            self.assertIn(b"kept-out", stdout)
+            self.assertIn(b"kept-err", stderr)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(alive(child))
+        finally:
+            if write_fd >= 0:
+                os.close(write_fd)
+            if read_fd >= 0:
+                os.close(read_fd)
+            if proc is not None:
+                verify_offline.close_pipes(proc)
+                if proc.poll() is None:
+                    try:
+                        os.kill(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    proc.wait(timeout=5)
+            if child is not None and alive(child):
+                os.kill(child, signal.SIGKILL)
 
     def test_denied_group_signal_warns_before_the_interrupt(self):
         proc = subprocess.Popen(

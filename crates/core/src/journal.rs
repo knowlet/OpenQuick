@@ -8,10 +8,11 @@
 //! re-issued on reload. This is not a crash-safe or multi-writer store; callers
 //! must serialize access. A crash can still leave a torn tail, which recovery
 //! rejects instead of repairing. The journal directory is trusted and owned by
-//! the process. A relative path is joined once to the working directory, and
-//! that absolute path is used for every later read, rename, and directory
-//! sync. A dangling journal symlink is followed once and the missing target is
-//! created. Concurrent modification of its entries is not supported.
+//! the process. On Unix, a relative path is joined once to the working
+//! directory, and that absolute path is used for every later read, rename, and
+//! directory sync. A dangling journal symlink is followed once and a missing
+//! file is created. A link whose target ends in `/` or `/.` is rejected before
+//! anything is created. Concurrent modification of its entries is not supported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -148,13 +149,15 @@ impl JournaledControlPlane {
     /// error. After an indeterminate append, do not infer the operation's
     /// result from the previous instance's in-memory state.
     ///
-    /// The journal path is resolved once, before the file is opened. A relative
-    /// path is joined to the working directory before any lookup. Missing
-    /// parents are created and the parent directory is canonicalized. An
-    /// existing file is canonicalized. A symlink is read once and resolved
-    /// against the directory that contains it, and a missing target is created
-    /// with the link left in place. A parent that is a symlink to a directory
-    /// is a directory.
+    /// The journal path is resolved once, before the file is opened. On Unix, a
+    /// relative path is joined to the working directory before any lookup.
+    /// Other platforms pass the path through unchanged. Missing parents are
+    /// created and the parent directory is canonicalized. An existing file is
+    /// canonicalized. A symlink is read once and resolved against the directory
+    /// that contains it. A link whose target ends in `/` or `/.` is rejected
+    /// before anything is created. A missing file is created with the link left
+    /// in place. Following a 41st link is an error. A parent that is a symlink
+    /// to a directory is a directory.
     /// Replay then reads that opened file. A metadata or read error is returned; it
     /// is not treated as an empty history. Permissions are changed only after
     /// the history replays, and only by replacing a group- or other-accessible
@@ -659,12 +662,13 @@ fn parent_directory(path: &Path) -> &Path {
 
 /// Resolve `path` once, after creating any missing parent.
 ///
-/// A relative path is joined to the working directory before any lookup. An
-/// existing file is canonicalized. A symlink is read once and resolved against
-/// the directory that contains it; a missing target is then created, and the
-/// link stays a link. A chain longer than 40 links is an error. The result is
-/// absolute. Opening, migration, rename, and the journal directory sync all
-/// use it.
+/// This is Unix only. A relative path is joined to the working directory
+/// before any lookup. An existing file is canonicalized. A symlink is read
+/// once and resolved against the directory that contains it. A link whose
+/// target ends in `/` or `/.` is rejected before anything is created. A missing
+/// file is then created, and the link stays a link. The 41st link is an error.
+/// The result is absolute. Opening, migration, rename, and the journal
+/// directory sync all use it.
 #[cfg(unix)]
 fn resolve_journal_path(path: &Path) -> Result<PathBuf, JournalError> {
     let anchored = if path.is_absolute() {
@@ -676,10 +680,13 @@ fn resolve_journal_path(path: &Path) -> Result<PathBuf, JournalError> {
 }
 
 #[cfg(unix)]
+fn symlink_names_a_directory(linked: &Path) -> bool {
+    let bytes = linked.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
+#[cfg(unix)]
 fn resolve_anchored(path: PathBuf, depth: u32) -> Result<PathBuf, JournalError> {
-    if depth >= 40 {
-        return Err(io::Error::other("journal symlink cycle or chain exceeds 40 links").into());
-    }
     let name = path
         .file_name()
         .filter(|name| *name != "." && *name != "..")
@@ -688,7 +695,15 @@ fn resolve_anchored(path: PathBuf, depth: u32) -> Result<PathBuf, JournalError> 
     ensure_directory_chain(parent)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            if depth >= 40 {
+                return Err(
+                    io::Error::other("journal symlink cycle or chain exceeds 40 links").into(),
+                );
+            }
             let linked = fs::read_link(&path)?;
+            if symlink_names_a_directory(&linked) {
+                return Err(io::Error::other("journal symlink names a directory").into());
+            }
             let next = if linked.is_absolute() {
                 linked
             } else {
@@ -2055,6 +2070,61 @@ mod tests {
         );
         let (_, events) = JournaledControlPlane::recover(&current).unwrap();
         assert_eq!(events, vec![JournalEvent::CreateSession(first)]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_directory_symlink_is_rejected_and_creates_nothing() {
+        for target in ["history/", "history/."] {
+            let root = unique_dir("dangling-dir-link");
+            let current = root.join("current");
+            std::os::unix::fs::symlink(target, &current).unwrap();
+            let err = JournaledControlPlane::open(&current).unwrap_err();
+            assert!(matches!(err, JournalError::Io(_)), "{target}: {err}");
+            assert!(!root.join("history").exists(), "{target}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forty_symlinks_create_the_missing_target() {
+        let root = unique_dir("forty-links");
+        std::os::unix::fs::symlink("final", root.join("link39")).unwrap();
+        for index in (0..39).rev() {
+            std::os::unix::fs::symlink(
+                format!("link{}", index + 1),
+                root.join(format!("link{index}")),
+            )
+            .unwrap();
+        }
+        JournaledControlPlane::open(root.join("link0")).unwrap();
+        assert!(root.join("final").is_file());
+        assert!(
+            std::fs::symlink_metadata(root.join("link0"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forty_first_symlink_creates_nothing() {
+        let root = unique_dir("forty-one-links");
+        std::os::unix::fs::symlink("final", root.join("link40")).unwrap();
+        for index in (0..40).rev() {
+            std::os::unix::fs::symlink(
+                format!("link{}", index + 1),
+                root.join(format!("link{index}")),
+            )
+            .unwrap();
+        }
+        let err = JournaledControlPlane::open(root.join("link0")).unwrap_err();
+        assert!(matches!(err, JournalError::Io(_)), "{err}");
+        assert!(!root.join("final").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

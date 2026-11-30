@@ -87,6 +87,7 @@ The observer includes two actual local negative controls: a shell writes a tempo
 Reproduce with a fresh output directory:
 
 ```sh
+set -e
 cargo build --workspace --release --locked --offline
 cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > /tmp/openquick-test-artifacts.jsonl
 e2e_binary=$(python3 - <<'PY'
@@ -99,7 +100,8 @@ print(next(row['executable'] for row in rows
            and row.get('executable')))
 PY
 )
-python3 scripts/verify_offline.py --e2e-binary "$e2e_binary" --output-dir /tmp/openquick-offline-evidence
+evidence=$(mktemp -d)
+python3 scripts/verify_offline.py --e2e-binary "$e2e_binary" --output-dir "$evidence"
 ```
 
 `--no-run` above only obtains the current test executable path; the observer then executes all eight tests. No credentials, service endpoint or paid API is used. Per-thread traces, stdout/stderr, binary fingerprints and `summary.json` are retained in the output directory. The observer is a local acceptance check; the existing GitHub Rust workflow automatically runs the new integration tests, but does not run the syscall observer.
@@ -115,7 +117,7 @@ At this 2026-10-25 snapshot, the three runtime-source fingerprints matched the i
 
 ### Observer corrections
 
-The 2026-10-25 observer accepted `clone` and `clone3` whenever the flags contained `CLONE_THREAD`, including `CLONE_UNTRACED`, and never matched a successful return value to a trace file. After a timeout it signaled only the original process group and then read stdout and stderr with no deadline, so a descendant in another session could hold a pipe open and hang the run. The script now rejects `CLONE_UNTRACED`, reports every positive `clone` or `clone3` thread id that has no trace file, signals surviving traced descendants, and applies the observation timeout to the final pipe drain. `prlimit64` is accepted only when the new-limit pointer is `NULL`. When `--e2e-binary` is set, `summary.json` records `e2e_binary_sha256`. The acceptance command passes that executable. `apps/openquick/src/main.rs` now uses `args_os`, so a non-UTF-8 argument exits 2 instead of panicking, and no longer matches its initial fingerprint. The syscall counts above are the 2026-10-25 observation, not a restatement of a later run.
+The 2026-10-25 observer accepted `clone` and `clone3` whenever the flags contained `CLONE_THREAD`, including `CLONE_UNTRACED`, and never matched a successful return value to a trace file. After a timeout it signaled only the original process group and then read stdout and stderr with no deadline, so a descendant in another session could hold a pipe open and hang the run. The script now rejects `CLONE_UNTRACED` and reports every positive `clone` or `clone3` thread id that has no trace file. It runs strace with `-q` so each trace keeps its terminal exit record, and a missing record is a violation. Timeout and keyboard interrupt signal the tracer and its live descendants through pidfds after checking start times; PID numbers found in trace files are not signaled. Trace inputs are opened with `O_NONBLOCK|O_NOFOLLOW` and must be regular files. The observation timeout applies to the final pipe drain. The CLI and `--e2e-binary` are copied once, hashed, and those copies are executed. `summary.json` records both digests when the integration binary is set. The acceptance command creates a new evidence directory and stops on the first failure. `prlimit64` is accepted only when the new-limit pointer is `NULL`. `apps/openquick/src/main.rs` uses `args_os`, so a non-UTF-8 argument exits 2 instead of panicking, and no longer matches its initial fingerprint. The syscall counts above are the 2026-10-25 observation, not a restatement of a later run.
 
 ### Mutation controls
 

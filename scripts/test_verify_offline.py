@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_offline
@@ -26,6 +28,7 @@ THREAD_FLAGS = (
     "CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|"
     "CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID"
 )
+DONE = "+++ exited with 0 +++\n"
 
 
 def clone3(thread_id):
@@ -62,13 +65,33 @@ class TraceInspectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = write_traces(root, {
-                "case.10": EXECVE + clone3(21) + clone3(23) + "exit_group(0) = ?\n",
-                "case.21": "exit(0) = ?\n",
+                "case.10": EXECVE + clone3(21) + clone3(23) + "exit_group(0) = ?\n" + DONE,
+                "case.21": "exit(0) = ?\n" + DONE,
             })
             report = verify_offline.inspect_trace(paths, threads=True)
         self.assertEqual(report["violations"], [
             "case.10:3: clone3: missing trace for thread 23",
         ])
+
+    def test_empty_worker_trace_is_a_violation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = write_traces(root, {
+                "case.10": EXECVE + clone3(21) + "exit_group(0) = ?\n" + DONE,
+                "case.21": "",
+            })
+            report = verify_offline.inspect_trace(paths, threads=True)
+        self.assertEqual(report["violations"], ["case.21: missing terminal record"])
+
+    def test_truncated_worker_trace_is_a_violation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = write_traces(root, {
+                "case.10": EXECVE + clone3(21) + "exit_group(0) = ?\n" + DONE,
+                "case.21": "exit(0) = ?\n",
+            })
+            report = verify_offline.inspect_trace(paths, threads=True)
+        self.assertEqual(report["violations"], ["case.21: missing terminal record"])
 
     def test_untraced_clone_is_rejected_even_when_its_file_exists(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,9 +101,9 @@ class TraceInspectionTests(unittest.TestCase):
                 + "clone(child_stack=0x51, flags=CLONE_VM|CLONE_FS|CLONE_FILES|"
                 "CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_UNTRACED, "
                 "parent_tidptr=0x61, tls=0x71, child_tidptr=0x81) = 22\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
-            paths = write_traces(root, {"case.10": leader, "case.22": "exit(0) = ?\n"})
+            paths = write_traces(root, {"case.10": leader, "case.22": "exit(0) = ?\n" + DONE})
             report = verify_offline.inspect_trace(paths, threads=True)
         self.assertEqual(report["violations"], ["case.10:2: clone: untraced clone"])
 
@@ -91,7 +114,7 @@ class TraceInspectionTests(unittest.TestCase):
                 EXECVE
                 + "clone(child_stack=0x51, flags=CLONE_THREAD|CLONE_UNTRACED, "
                 "parent_tidptr=0x61, tls=0x71, child_tidptr=0x81) = 22\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {"case.10": leader})
             report = verify_offline.inspect_trace(paths, threads=True)
@@ -109,12 +132,12 @@ class TraceInspectionTests(unittest.TestCase):
                 + "clone(child_stack=0x51, flags=CLONE_VM|CLONE_FS|CLONE_FILES|"
                 "CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM, parent_tidptr=0x61, "
                 "tls=0x71, child_tidptr=0x81) = 22\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {
                 "case.10": leader,
-                "case.21": "exit(0) = ?\n",
-                "case.22": "exit(0) = ?\n",
+                "case.21": "exit(0) = ?\n" + DONE,
+                "case.22": "exit(0) = ?\n" + DONE,
             })
             report = verify_offline.inspect_trace(paths, threads=True)
         self.assertEqual(report["violations"], [])
@@ -127,7 +150,7 @@ class TraceInspectionTests(unittest.TestCase):
                 + "clone(child_stack=0x51, flags=" + THREAD_FLAGS + ", "
                 "parent_tidptr=0x61, tls=0x71, child_tidptr=0x81) = -1 EAGAIN "
                 "(Resource temporarily unavailable)\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {"case.10": leader})
             report = verify_offline.inspect_trace(paths, threads=True)
@@ -142,7 +165,7 @@ class TraceInspectionTests(unittest.TestCase):
                 "CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM, parent_tidptr=0x61, "
                 "tls=0x71, child_tidptr=0x81 <unfinished ...>\n"
                 + "<... clone resumed>) = 22\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {"case.10": leader})
             report = verify_offline.inspect_trace(paths, threads=True)
@@ -154,8 +177,8 @@ class TraceInspectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             paths = write_traces(root, {
-                "case.10": EXECVE + clone3(21) + "exit_group(0) = ?\n",
-                "case.21": "exit(0) = ?\n",
+                "case.10": EXECVE + clone3(21) + "exit_group(0) = ?\n" + DONE,
+                "case.21": "exit(0) = ?\n" + DONE,
             })
             report = verify_offline.inspect_trace(paths, threads=False)
         self.assertEqual(report["violations"], [
@@ -169,9 +192,9 @@ class TraceInspectionTests(unittest.TestCase):
                 EXECVE
                 + "clone(child_stack=0x51, flags=CLONE_THREAD|0x00800000, "
                 "parent_tidptr=0x61, tls=0x71, child_tidptr=0x81) = 22\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
-            paths = write_traces(root, {"case.10": leader, "case.22": "exit(0) = ?\n"})
+            paths = write_traces(root, {"case.10": leader, "case.22": "exit(0) = ?\n" + DONE})
             report = verify_offline.inspect_trace(paths, threads=True)
         self.assertEqual(report["violations"], ["case.10:2: clone: undecoded clone flags"])
 
@@ -182,7 +205,7 @@ class TraceInspectionTests(unittest.TestCase):
                 EXECVE
                 + "prlimit64(0, RLIMIT_STACK, NULL, {rlim_cur=8192*1024, "
                 "rlim_max=RLIM64_INFINITY}) = 0\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {"case.10": leader})
             report = verify_offline.inspect_trace(paths, threads=False)
@@ -194,7 +217,7 @@ class TraceInspectionTests(unittest.TestCase):
             leader = (
                 EXECVE
                 + "prlimit64(0, RLIMIT_NOFILE, {rlim_cur=1024, rlim_max=1024}, NULL) = 0\n"
-                + "exit_group(0) = ?\n"
+                + "exit_group(0) = ?\n" + DONE
             )
             paths = write_traces(root, {"case.10": leader})
             report = verify_offline.inspect_trace(paths, threads=False)
@@ -236,25 +259,199 @@ class TerminationTests(unittest.TestCase):
         self.assertIsNone(verify_offline.parent_pid("42 (no closing paren S 9"))
         self.assertIsNone(verify_offline.parent_pid("42 (python3) S not-a-pid"))
 
-    def test_trace_pids_come_from_filenames_and_clone_results(self):
+    def test_trace_paths_ignore_non_pid_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             prefix = root / "case"
             write_traces(root, {
-                "case.40": (
-                    "clone3({flags=" + THREAD_FLAGS + "}, 88) = 41\n"
-                    "<... clone resumed>) = 42\n"
-                    "clone(child_stack=0, flags=CLONE_THREAD) = -1 EAGAIN (Resource temporarily unavailable)\n"
-                    'execve("/bin/clone", ["/bin/clone"], 0x1 /* 1 var */) = 0\n'
-                ),
+                "case.40": "exit(0) = ?\n",
                 "case.1": "exit(0) = ?\n",
                 "case.stdout": "not a trace\n",
                 "case.40extra": "exit(0) = ?\n",
             })
             paths = verify_offline.trace_paths(prefix)
-            self.assertEqual([path.name for path in paths], ["case.1", "case.40"])
-            self.assertEqual(verify_offline.traced_pids(paths), {40})
-            self.assertEqual(verify_offline.pids_recorded_in_traces(paths), {41, 42})
+        self.assertEqual([path.name for path in paths], ["case.1", "case.40"])
+
+    def test_cleanup_does_not_signal_a_pid_that_only_appears_in_a_trace(self):
+        unrelated = subprocess.Popen(["/bin/sleep", "60"])
+        observed = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        pin = None
+        killed = []
+        try:
+            self.assertTrue(alive(unrelated.pid))
+            self.assertTrue(alive(observed.pid))
+            pin = verify_offline.pin_task(observed.pid)
+            self.assertIsNotNone(pin)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                trace = root / f"case.{unrelated.pid}"
+                trace.write_text(
+                    "clone(child_stack=0, flags=CLONE_THREAD) = "
+                    + str(unrelated.pid) + "\n",
+                    encoding="ascii",
+                )
+                real_kill = os.kill
+                real_killpg = os.killpg
+
+                def reject_kill(pid, sig, *_args):
+                    killed.append(("kill", pid, sig))
+                    raise AssertionError(f"os.kill {pid}")
+
+                def reject_killpg(pid, sig, *_args):
+                    killed.append(("killpg", pid, sig))
+                    raise AssertionError(f"os.killpg {pid}")
+
+                def reject_read(*_args, **_kwargs):
+                    raise AssertionError("cleanup read a trace")
+
+                with mock.patch.object(os, "kill", reject_kill), \
+                        mock.patch.object(os, "killpg", reject_killpg), \
+                        mock.patch.object(verify_offline, "read_trace", reject_read):
+                    verify_offline.terminate_observation(observed, pin)
+            # Delivery of the pidfd signal is asynchronous. Wait for that task,
+            # not for an unrelated process whose PID only appeared in a trace.
+            observed.wait(timeout=2)
+            self.assertFalse(alive(observed.pid))
+            self.assertTrue(alive(unrelated.pid))
+            self.assertEqual(killed, [])
+        finally:
+            if pin is not None:
+                os.close(pin.fd)
+            for process in (observed, unrelated):
+                if process.poll() is None:
+                    os.kill(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+
+    def test_trace_open_rejects_fifo_and_symlink_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fifo = root / "case.4"
+            os.mkfifo(fifo)
+            regular = root / "regular"
+            regular.write_text("execve\n", encoding="ascii")
+            link = root / "case.5"
+            link.symlink_to(regular)
+            started = time.monotonic()
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("trace open blocked")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(3)
+            try:
+                fifo_text, fifo_error = verify_offline.read_trace(fifo)
+                link_text, link_error = verify_offline.read_trace(link)
+                good = root / "case.6"
+                good.write_text(EXECVE + DONE, encoding="ascii")
+                good_text, good_error = verify_offline.read_trace(good)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNone(fifo_text)
+        self.assertEqual(fifo_error, "case.4: trace is not a regular file")
+        self.assertIsNone(link_text)
+        self.assertIn("case.5: unreadable trace", link_error)
+        self.assertIsNone(good_error)
+        self.assertIn("execve", good_text)
+
+    def test_timeout_stops_tasks_before_reading_traces(self):
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "strace is required")
+        marker = f"openquick-observer-fifo-{os.getpid()}-{time.time_ns()}"
+        events = []
+        real_terminate = verify_offline.terminate_observation
+        real_inspect = verify_offline.inspect_trace
+
+        def terminate(process, tracer):
+            events.append("terminate")
+            real_terminate(process, tracer)
+
+        def inspect(paths, threads=False):
+            events.append("inspect")
+            return real_inspect(paths, threads)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            os.mkfifo(root / "case.77")
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("timeout cleanup blocked on a trace")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(15)
+            try:
+                with mock.patch.object(verify_offline, "terminate_observation", terminate), \
+                        mock.patch.object(verify_offline, "inspect_trace", inspect):
+                    started = time.monotonic()
+                    report, _, _ = verify_offline.observe(
+                        strace,
+                        [sys.executable, "-c", f"import time\ntime.sleep(30)\n# {marker}"],
+                        root / "case",
+                        work,
+                        1,
+                    )
+                    elapsed = time.monotonic() - started
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+                self.kill_marked(marker)
+        self.assertEqual(events[:2], ["terminate", "inspect"])
+        self.assertTrue(report["timeout"])
+        self.assertIn("case.77: trace is not a regular file", report["violations"])
+        self.assertLess(elapsed, 10)
+
+    def test_keyboard_interrupt_reaps_the_tracer(self):
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "strace is required")
+        marker = f"openquick-observer-interrupt-{os.getpid()}-{time.time_ns()}"
+        procs = []
+        real_popen = verify_offline.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+
+            def communicate(timeout=None):
+                raise KeyboardInterrupt
+
+            proc.communicate = communicate
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("interrupt cleanup hung")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(15)
+            try:
+                with mock.patch.object(verify_offline.subprocess, "Popen", popen):
+                    started = time.monotonic()
+                    with self.assertRaises(KeyboardInterrupt):
+                        verify_offline.observe(
+                            strace,
+                            [sys.executable, "-c", f"import time\ntime.sleep(60)\n# {marker}"],
+                            root / "case",
+                            work,
+                            30,
+                        )
+                    elapsed = time.monotonic() - started
+                self.assertEqual(len(procs), 1)
+                proc = procs[0]
+                self.assertIsNotNone(proc.returncode)
+                self.assertFalse(alive(proc.pid))
+                self.assertFalse(self.marked_alive(marker))
+                self.assertLess(elapsed, 10)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+                self.kill_marked(marker)
 
     def test_timeout_kills_setsid_descendant_and_returns(self):
         strace = shutil.which("strace")
@@ -318,6 +515,19 @@ time.sleep(120)
         self.assertIn(marker, stdout)
         self.assertIn(marker, stderr)
 
+    def marked_alive(self, marker):
+        encoded = marker.encode()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                cmdline = Path(f"/proc/{entry}/cmdline").read_bytes()
+            except OSError:
+                continue
+            if encoded in cmdline and alive(int(entry)):
+                return True
+        return False
+
     def kill_marked(self, marker):
         encoded = marker.encode()
         for entry in os.listdir("/proc"):
@@ -335,11 +545,11 @@ time.sleep(120)
 
 
 class ReportTests(unittest.TestCase):
-    def run_observer(self, output, extra):
+    def run_observer(self, output, binary, extra):
         argv = [
             "verify_offline.py",
             "--binary",
-            "/bin/true",
+            str(binary),
             "--output-dir",
             str(output),
             "--timeout",
@@ -357,28 +567,80 @@ class ReportTests(unittest.TestCase):
         summary = json.loads((output / "summary.json").read_text())
         return code, summary, stdout.getvalue()
 
-    def test_summary_records_e2e_binary_sha256(self):
-        digest = hashlib.sha256(Path("/bin/true").read_bytes()).hexdigest()
+    def test_summary_hashes_staged_copies_of_distinct_binaries(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "out"
+            root = Path(directory)
+            cli = root / "cli-src"
+            e2e = root / "e2e-src"
+            shutil.copy("/bin/true", cli)
+            shutil.copy("/bin/false", e2e)
+            cli.chmod(0o755)
+            e2e.chmod(0o755)
+            cli_hash = hashlib.sha256(cli.read_bytes()).hexdigest()
+            e2e_hash = hashlib.sha256(e2e.read_bytes()).hexdigest()
+            self.assertNotEqual(cli_hash, e2e_hash)
+            output = root / "out"
             output.mkdir()
-            code, summary, printed = self.run_observer(output, ["--e2e-binary", "/bin/true"])
-        self.assertEqual(summary["e2e_binary_sha256"], digest, printed)
-        self.assertEqual(summary["binary_sha256"], digest)
-        self.assertTrue(summary["results"]["negative-control"]["passed"], printed)
-        self.assertTrue(summary["results"]["process-control"]["passed"], printed)
-        self.assertNotEqual(code, 0)
+            replaced = {"done": False}
+            real_observe = verify_offline.observe
+
+            def observe(*args, **kwargs):
+                if not replaced["done"]:
+                    cli.write_bytes(e2e.read_bytes())
+                    replaced["done"] = True
+                return real_observe(*args, **kwargs)
+
+            with mock.patch.object(verify_offline, "observe", observe):
+                code, summary, printed = self.run_observer(
+                    output, cli, ["--e2e-binary", str(e2e)],
+                )
+            self.assertTrue(replaced["done"])
+            self.assertEqual(summary["binary_sha256"], cli_hash, printed)
+            self.assertEqual(summary["e2e_binary_sha256"], e2e_hash, printed)
+            self.assertNotEqual(summary["binary_sha256"], summary["e2e_binary_sha256"])
+            staged_cli = Path(summary["results"]["status"]["command"][0])
+            staged_e2e = Path(summary["results"]["e2e"]["command"][0])
+            self.assertNotEqual(staged_cli.resolve(), cli.resolve())
+            self.assertNotEqual(staged_e2e.resolve(), e2e.resolve())
+            self.assertEqual(hashlib.sha256(staged_cli.read_bytes()).hexdigest(), cli_hash)
+            self.assertEqual(hashlib.sha256(staged_e2e.read_bytes()).hexdigest(), e2e_hash)
+            self.assertNotEqual(hashlib.sha256(cli.read_bytes()).hexdigest(), cli_hash)
+            for name in ("status", "demo", "gateway", "unknown", "extra-argument"):
+                self.assertEqual(summary["results"][name]["command"][0], str(staged_cli))
+            self.assertTrue(summary["results"]["negative-control"]["passed"], printed)
+            self.assertTrue(summary["results"]["process-control"]["passed"], printed)
+            self.assertNotEqual(code, 0)
 
     def test_summary_omits_e2e_hash_without_the_flag(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "out"
+            root = Path(directory)
+            output = root / "out"
             output.mkdir()
-            _, summary, printed = self.run_observer(output, [])
+            _, summary, printed = self.run_observer(output, "/bin/true", [])
         self.assertNotIn("e2e_binary_sha256", summary, printed)
         self.assertEqual(
             summary["binary_sha256"],
             hashlib.sha256(Path("/bin/true").read_bytes()).hexdigest(),
         )
+
+
+class AcceptanceCommandTests(unittest.TestCase):
+    def test_acceptance_block_is_fresh_and_stops_on_failure(self):
+        text = Path(__file__).resolve().parents[1].joinpath("docs", "acceptance.md").read_text()
+        blocks = []
+        remaining = text
+        while "```sh\n" in remaining:
+            remaining = remaining.split("```sh\n", 1)[1]
+            block, remaining = remaining.split("```", 1)
+            blocks.append(block)
+        block = next(item for item in blocks if "verify_offline.py" in item)
+        self.assertTrue(block.startswith("set -e\n"))
+        self.assertIn("evidence=$(mktemp -d)\n", block)
+        self.assertIn('--output-dir "$evidence"\n', block)
+        self.assertLess(block.index("set -e\n"), block.index("verify_offline.py"))
+        self.assertLess(block.index("mktemp -d"), block.index("verify_offline.py"))
+        self.assertLess(block.index("verify_offline.py"), block.index("test_verify_offline.py"))
+        self.assertNotIn("/tmp/openquick-offline-evidence", block)
 
 
 if __name__ == "__main__":

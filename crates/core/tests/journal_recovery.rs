@@ -690,3 +690,211 @@ fn rejected_file_keeps_its_mode() {
     assert_eq!(std::fs::read(&path).unwrap(), b"not a journal");
     std::fs::remove_file(&path).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn recovery_through_a_symlink_keeps_the_link_and_the_target() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = scratch_dir("symlink");
+    let history = dir.join("history");
+    let current = dir.join("current");
+    let first = scope("tenant-1", "session-1");
+    {
+        let mut plane = JournaledControlPlane::open(&history).unwrap();
+        plane.create_session(first.clone()).unwrap();
+    }
+    let mut perms = std::fs::metadata(&history).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&history, perms).unwrap();
+    let original = std::fs::File::open(&history).unwrap();
+    let original_ino = original.metadata().unwrap().ino();
+    let original_len = original.metadata().unwrap().len();
+    std::os::unix::fs::symlink("history", &current).unwrap();
+
+    let (mut plane, events) = JournaledControlPlane::recover(&current).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+    assert!(
+        std::fs::symlink_metadata(&current)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_link(&current).unwrap(),
+        std::path::Path::new("history")
+    );
+    let migrated = std::fs::metadata(&history).unwrap();
+    assert_eq!(migrated.permissions().mode() & 0o777, 0o600);
+    assert_ne!(migrated.ino(), original_ino);
+    assert_eq!(original.metadata().unwrap().len(), original_len);
+
+    let second = scope("tenant-1", "session-2");
+    plane.create_session(second.clone()).unwrap();
+    assert_eq!(
+        original.metadata().unwrap().len(),
+        original_len,
+        "the original inode received the appended session"
+    );
+    drop(plane);
+    drop(original);
+
+    let expected = vec![
+        JournalEvent::CreateSession(first),
+        JournalEvent::CreateSession(second),
+    ];
+    let (_, via_current) = JournaledControlPlane::recover(&current).unwrap();
+    let (_, via_history) = JournaledControlPlane::recover(&history).unwrap();
+    assert_eq!(via_current, expected);
+    assert_eq!(via_history, expected);
+    assert!(
+        std::fs::symlink_metadata(&current)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_directory_sync_failure_blocks_the_retry_too() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("dir-sync");
+    let path = dir.join("journal");
+    let first = scope("tenant-1", "session-1");
+    {
+        let mut plane = JournaledControlPlane::open(&path).unwrap();
+        plane.create_session(first.clone()).unwrap();
+    }
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path, perms).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    struct Restore {
+        dir: std::path::PathBuf,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let mut perms = std::fs::metadata(&self.dir).unwrap().permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&self.dir, perms).unwrap();
+        }
+    }
+    let _restore = Restore { dir: dir.clone() };
+    let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+    perms.set_mode(0o300);
+    std::fs::set_permissions(&dir, perms).unwrap();
+
+    for _ in 0..2 {
+        let err = JournaledControlPlane::recover(&path).unwrap_err();
+        assert!(
+            matches!(err, JournalError::Io(ref io) if io.kind() == ErrorKind::PermissionDenied),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(_restore);
+
+    let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+    let second = scope("tenant-1", "session-2");
+    plane.create_session(second.clone()).unwrap();
+    drop(plane);
+    let (_, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            JournalEvent::CreateSession(first),
+            JournalEvent::CreateSession(second),
+        ]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn migrated_journal_is_0600_under_a_restrictive_umask() {
+    if std::env::var_os("OPENQUICK_UMASK_CHILD").is_some() {
+        restrictive_umask_child();
+        return;
+    }
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 0222; exec \"$1\" --exact migrated_journal_is_0600_under_a_restrictive_umask")
+        .arg("sh")
+        .arg(std::env::current_exe().unwrap())
+        .env("OPENQUICK_UMASK_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed") && stdout.contains("0 failed"),
+        "status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn restrictive_umask_child() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("umask");
+    // umask 0222 would otherwise create this directory without owner write.
+    let mut dir_perms = std::fs::metadata(&dir).unwrap().permissions();
+    dir_perms.set_mode(0o700);
+    std::fs::set_permissions(&dir, dir_perms).unwrap();
+    let migrated = dir.join("migrated");
+    std::fs::write(&migrated, []).unwrap();
+    let mut perms = std::fs::metadata(&migrated).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&migrated, perms).unwrap();
+    let session = scope("tenant-1", "session-1");
+    {
+        let mut plane = JournaledControlPlane::open(&migrated).unwrap();
+        assert_eq!(mode_bits(&migrated), 0o600);
+        plane.create_session(session.clone()).unwrap();
+    }
+    let (plane, events) = JournaledControlPlane::recover(&migrated).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(session)]);
+    assert_eq!(mode_bits(&migrated), 0o600);
+    drop(plane);
+
+    let created = dir.join("created");
+    let created_session = scope("tenant-1", "session-created");
+    {
+        let mut plane = JournaledControlPlane::open(&created).unwrap();
+        assert_eq!(mode_bits(&created), 0o600);
+        plane.create_session(created_session.clone()).unwrap();
+    }
+    let (plane, events) = JournaledControlPlane::recover(&created).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(created_session)]);
+    assert_eq!(mode_bits(&created), 0o600);
+    drop(plane);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "openquick-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn mode_bits(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}

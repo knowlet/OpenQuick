@@ -146,8 +146,10 @@ impl JournaledControlPlane {
     ///
     /// The file is opened once. A metadata or read error is returned; it is
     /// not treated as an empty history. Permissions are changed only after
-    /// the history replays. On Unix that change replaces a group- or
-    /// other-accessible inode instead of calling `chmod` on it.
+    /// the history replays. On Unix that change replaces the resolved target
+    /// of a group- or other-accessible inode instead of calling `chmod` on
+    /// it, and this open is not usable until that target's parent directory
+    /// has been synced.
     pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalEvent>), JournalError> {
         let path = path.as_ref();
         let mut journal = JournalWriter::open(path)?;
@@ -343,6 +345,16 @@ thread_local! {
     static INJECT_METADATA_FAILURE: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Remaining parent-directory syncs to fail. Each attempt of the
+    /// production sync path consumes one.
+    static DIRECTORY_SYNC_FAILURES: Cell<u32> = const { Cell::new(0) };
+    /// Entries into the production parent-directory sync, including a retry
+    /// after an injected failure.
+    static DIRECTORY_SYNC_ATTEMPTS: Cell<u32> = const { Cell::new(0) };
+}
+
 impl JournalWriter {
     fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         if let Some(parent) = path.as_ref().parent()
@@ -351,10 +363,12 @@ impl JournalWriter {
             fs::create_dir_all(parent)?;
         }
         let mut options = OpenOptions::new();
-        // Unix keeps O_APPEND so an append-only inode (chattr +a) can be
-        // recovered and truncated with `set_len`. Windows append mode does
-        // not grant FILE_WRITE_DATA, so that build uses a read/write handle
-        // and seeks to EOF before each record.
+        // Unix keeps O_APPEND so an append-only (+a) inode can be opened and
+        // recovered. On an ordinary file, `set_len` restores a failed append.
+        // On a +a inode, Linux rejects `set_len` with EPERM, so rollback
+        // returns `IndeterminateAppend` and poisons the writer. Windows
+        // append mode does not grant FILE_WRITE_DATA, so that build uses a
+        // read/write handle and seeks to EOF before each record.
         options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
@@ -512,14 +526,26 @@ impl JournalWriter {
     /// Accept this descriptor for later appends.
     ///
     /// On Unix, a group- or other-accessible inode is not chmod'd: callers
-    /// who opened it earlier would keep reading new records. The validated
-    /// bytes are copied to a new mode `0600` inode created with `O_EXCL` in
-    /// the same directory, fsynced, and renamed over `path`. The directory
-    /// is then fsynced. The original inode receives nothing further.
+    /// who opened it earlier would keep reading new records. Symlinks are
+    /// resolved and the target directory entry is replaced, so the link the
+    /// caller opened stays a link. The validated bytes are copied to a new
+    /// inode created with `O_EXCL` in that entry's directory, `fchmod`'d to
+    /// mode `0600`, fsynced, and renamed over the resolved entry. An
+    /// already-private journal keeps this opened descriptor. A migrated
+    /// journal appends to the new inode's descriptor. The original inode
+    /// receives nothing further.
+    ///
+    /// Appends are not accepted until the parent directory of that entry has
+    /// been synced during this open. A failed sync leaves the new inode in
+    /// place when the rename already happened; the next open must sync the
+    /// directory again before it can append.
     fn seal_private(&mut self, path: &Path) -> Result<(), JournalError> {
         #[cfg(unix)]
         {
-            self.migrate_if_shared(path)?;
+            let target = resolve_journal_entry(path)?;
+            self.migrate_if_shared(&target)?;
+            self.enforce_mode_0600()?;
+            self.sync_parent_directory(&target)?;
         }
         #[cfg(not(unix))]
         let _ = path;
@@ -532,10 +558,7 @@ impl JournalWriter {
         if self.file.metadata()?.permissions().mode() & 0o077 == 0 {
             return Ok(());
         }
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
+        let parent = parent_directory(path);
         let file_name = path
             .file_name()
             .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
@@ -544,16 +567,23 @@ impl JournalWriter {
         options.read(true).write(true).create_new(true).append(true);
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut fresh = options.open(&tmp_path)?;
+        // `OpenOptions` mode is filtered by umask. `fchmod` is not, so the
+        // replacement is 0600 even when umask would leave it unwritable.
+        if let Err(err) = fresh.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(fresh);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         if let Err(err) = copy_validated_journal(&mut self.file, &mut fresh) {
             drop(fresh);
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
         fresh.seek(SeekFrom::End(0))?;
-        if fresh.metadata()?.permissions().mode() & 0o077 != 0 {
+        if fresh.metadata()?.permissions().mode() & 0o777 != 0o600 {
             drop(fresh);
             let _ = fs::remove_file(&tmp_path);
-            return Err(io::Error::other("replacement journal is not owner-only").into());
+            return Err(io::Error::other("replacement journal is not mode 0600").into());
         }
         if let Err(err) = fs::rename(&tmp_path, path) {
             drop(fresh);
@@ -561,7 +591,55 @@ impl JournalWriter {
             return Err(err.into());
         }
         self.file = fresh;
-        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    /// `fchmod` an owner-only descriptor that umask created without owner
+    /// write. A group- or other-accessible inode is migrated instead; this
+    /// does not chmod it.
+    #[cfg(unix)]
+    fn enforce_mode_0600(&mut self) -> Result<(), JournalError> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = self.file.metadata()?.permissions().mode();
+        if mode & 0o777 == 0o600 {
+            return Ok(());
+        }
+        if mode & 0o077 != 0 {
+            return Err(io::Error::other("journal is still group- or other-accessible").into());
+        }
+        self.file
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        self.file.sync_all()?;
+        let mode = self.file.metadata()?.permissions().mode();
+        if mode & 0o777 != 0o600 {
+            return Err(io::Error::other("journal mode is not 0600").into());
+        }
+        Ok(())
+    }
+
+    /// Sync the directory that contains the resolved journal entry.
+    ///
+    /// The attempt is counted before the directory is opened, so a caller
+    /// that returns without reaching this function does not look like a
+    /// completed sync.
+    #[cfg(unix)]
+    fn sync_parent_directory(&self, path: &Path) -> Result<(), JournalError> {
+        #[cfg(test)]
+        DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        let directory = File::open(parent_directory(path))?;
+        #[cfg(test)]
+        if DIRECTORY_SYNC_FAILURES.with(|count| {
+            let left = count.get();
+            if left == 0 {
+                false
+            } else {
+                count.set(left - 1);
+                true
+            }
+        }) {
+            return Err(io::Error::other("injected directory sync failure").into());
+        }
+        directory.sync_all()?;
         Ok(())
     }
 
@@ -576,9 +654,37 @@ impl JournalWriter {
 }
 
 #[cfg(unix)]
+fn parent_directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn resolve_journal_entry(path: &Path) -> Result<std::path::PathBuf, JournalError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&current)?.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let linked = fs::read_link(&current)?;
+        current = if linked.is_absolute() {
+            linked
+        } else {
+            match current.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(linked),
+                _ => linked,
+            }
+        };
+    }
+    Err(io::Error::other("journal symlink cycle or chain exceeds 40 links").into())
+}
+
+#[cfg(unix)]
 fn migration_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = std::ffi::OsString::from(".");
     name.push(file_name);
@@ -1362,6 +1468,73 @@ mod tests {
             plane.create_session(session),
             Err(JournalError::Replay(Error::SessionExists))
         ));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_failure_is_retried_before_append() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(0));
+                super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+            }
+        }
+        let _reset = Reset;
+        super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(0));
+        super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+
+        let path = temp_path("dir-sync");
+        let first = scope("tenant-1", "session-1");
+        {
+            let mut plane = JournaledControlPlane::open(&path).unwrap();
+            plane.create_session(first.clone()).unwrap();
+        }
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(1));
+        super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+        let err = JournaledControlPlane::recover(&path).unwrap_err();
+        match err {
+            JournalError::Io(err) => {
+                assert_eq!(err.to_string(), "injected directory sync failure", "{err}");
+            }
+            other => panic!("expected injected directory sync failure, got {other}"),
+        }
+        assert_eq!(
+            super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.get()),
+            1,
+            "the failed recovery did not reach the directory sync"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(
+            super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.get()),
+            2,
+            "retry acknowledged recovery without syncing the directory again"
+        );
+        assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+        let second = scope("tenant-1", "session-2");
+        plane.create_session(second.clone()).unwrap();
+        drop(plane);
+        let (_, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                JournalEvent::CreateSession(first),
+                JournalEvent::CreateSession(second),
+            ]
+        );
         std::fs::remove_file(&path).unwrap();
     }
 

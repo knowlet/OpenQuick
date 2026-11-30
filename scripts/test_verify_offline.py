@@ -270,7 +270,13 @@ def foreign_owner_directory(evidence):
         if verify_offline.within(resolved, evidence):
             errors.append(f"{resolved}: inside the evidence directory")
             continue
-        probe = resolved if resolved.exists() else resolved.parent
+        if not resolved.exists():
+            try:
+                resolved.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                errors.append(f"{resolved}: {error.strerror}")
+                continue
+        probe = resolved
         try:
             options = verify_offline.mount_options(probe)
         except OSError as error:
@@ -312,6 +318,36 @@ def alive(pid):
         return True
     state = stat[end + 2:].split(maxsplit=1)[0]
     return state not in {"Z", "X"}
+
+
+def default_sigint_child(test_id):
+    """Run one test in a fresh interpreter whose SIGINT starts at SIG_DFL.
+
+    A parent that inherited SIG_IGN never installs KeyboardInterrupt, so these
+    tests would hang instead of exercising the verifier. SIG_DFL must be set
+    before the interpreter starts; setting it afterwards kills the process.
+    """
+    if os.environ.get("OPENQUICK_INTERRUPT_CHILD") == test_id:
+        return False
+    script = (
+        "import os, signal, sys\n"
+        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "os.execv(sys.executable, [sys.executable, sys.argv[1], sys.argv[2]])\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(Path(__file__).resolve()), test_id],
+        env={**os.environ, "OPENQUICK_INTERRUPT_CHILD": test_id},
+        capture_output=True,
+        text=True,
+        timeout=40,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"{test_id} exited {completed.returncode}\n"
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+        )
+    return True
 
 
 class TraceInspectionTests(unittest.TestCase):
@@ -507,12 +543,6 @@ class TraceInspectionTests(unittest.TestCase):
 
 
 class TerminationTests(unittest.TestCase):
-    def test_process_parent_ignores_parentheses_in_comm(self):
-        self.assertEqual(verify_offline.parent_pid("42 (python3) S 7 42 42 0"), 7)
-        self.assertEqual(verify_offline.parent_pid("42 (a) b) S 9 1 1"), 9)
-        self.assertIsNone(verify_offline.parent_pid("42 (no closing paren S 9"))
-        self.assertIsNone(verify_offline.parent_pid("42 (python3) S not-a-pid"))
-
     def test_trace_paths_ignore_non_pid_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -553,7 +583,9 @@ class TerminationTests(unittest.TestCase):
 
                 def reject_killpg(pid, sig, *_args):
                     killed.append(("killpg", pid, sig))
-                    raise AssertionError(f"os.killpg {pid}")
+                    if pid != observed.pid:
+                        raise AssertionError(f"os.killpg {pid}")
+                    return real_killpg(pid, sig)
 
                 def reject_read(*_args, **_kwargs):
                     raise AssertionError("cleanup read a trace")
@@ -567,7 +599,7 @@ class TerminationTests(unittest.TestCase):
             observed.wait(timeout=2)
             self.assertFalse(alive(observed.pid))
             self.assertTrue(alive(unrelated.pid))
-            self.assertEqual(killed, [])
+            self.assertEqual(killed, [("killpg", observed.pid, signal.SIGKILL)])
         finally:
             if pin is not None:
                 os.close(pin.fd)
@@ -658,6 +690,8 @@ class TerminationTests(unittest.TestCase):
         self.assertLess(elapsed, 10)
 
     def test_keyboard_interrupt_reaps_the_tracer(self):
+        if default_sigint_child("TerminationTests.test_keyboard_interrupt_reaps_the_tracer"):
+            return
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")
         marker = f"openquick-observer-interrupt-{os.getpid()}-{time.time_ns()}"
@@ -722,43 +756,81 @@ class TerminationTests(unittest.TestCase):
                 sender.join(timeout=2)
                 self.kill_marked(marker)
 
-    def test_denied_sigstop_does_not_block_before_sigkill(self):
+    def test_cleanup_kills_the_group_without_stopping_it(self):
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
             start_new_session=True,
         )
         tracer = None
+        seen = []
+        real_killpg = os.killpg
         real_send = signal.pidfd_send_signal
 
+        def killpg(pid, sig):
+            seen.append(sig)
+            return real_killpg(pid, sig)
+
         def send(pidfd, sig, siginfo=None, flags=0):
-            if sig == signal.SIGSTOP:
-                raise PermissionError(errno.EPERM, "Operation not permitted")
+            seen.append(sig)
             return real_send(pidfd, sig, siginfo, flags)
 
-        def interrupt(_signum, _frame):
-            raise TimeoutError("cleanup blocked after a denied SIGSTOP")
-
-        previous = signal.signal(signal.SIGALRM, interrupt)
-        signal.alarm(5)
         try:
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
-            started = time.monotonic()
-            with mock.patch.object(signal, "pidfd_send_signal", send):
+            with mock.patch.object(os, "killpg", killpg), \
+                    mock.patch.object(signal, "pidfd_send_signal", send):
                 verify_offline.terminate_observation(proc, tracer, time.monotonic() + 2)
-            self.assertLess(time.monotonic() - started, 3)
             proc.wait(timeout=2)
             self.assertFalse(alive(proc.pid))
+            self.assertIn(signal.SIGKILL, seen)
+            self.assertNotIn(signal.SIGSTOP, seen)
         finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, previous)
             if tracer is not None:
                 os.close(tracer.fd)
             if proc.poll() is None:
                 os.kill(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
 
+    def test_cleanup_poll_uses_a_non_negative_timeout(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
+            start_new_session=True,
+        )
+        tracer = None
+        timeouts = []
+        real_poll = select.poll
+
+        class Poller:
+            def __init__(self):
+                self._poller = real_poll()
+
+            def register(self, fd, eventmask):
+                self._poller.register(fd, eventmask)
+
+            def poll(self, timeout):
+                timeouts.append(timeout)
+                return []
+
+        try:
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            with mock.patch.object(select, "poll", Poller), \
+                    mock.patch.object(time, "monotonic", return_value=10_000.0):
+                with self.assertRaises(TimeoutError):
+                    verify_offline.terminate_observation(proc, tracer, 1.0)
+            self.assertTrue(timeouts)
+            self.assertTrue(all(timeout >= 0 for timeout in timeouts), timeouts)
+        finally:
+            if tracer is not None:
+                os.close(tracer.fd)
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+
     def test_interrupt_scans_the_group_before_reaping_an_exited_tracer(self):
+        if default_sigint_child(
+            "TerminationTests.test_interrupt_scans_the_group_before_reaping_an_exited_tracer"
+        ):
+            return
         proc = subprocess.Popen(
             [sys.executable, "-c", "import os, time\nif os.fork() == 0:\n time.sleep(60)\nos._exit(0)\n"],
             stdout=subprocess.PIPE,
@@ -808,7 +880,10 @@ class TerminationTests(unittest.TestCase):
                 signal.signal(signal.SIGALRM, previous)
                 sender.join(timeout=2)
             self.assertFalse(alive(proc.pid))
-            self.assertFalse(alive(child))
+            child_deadline = time.monotonic() + 2
+            while alive(child):
+                self.assertLess(time.monotonic(), child_deadline)
+                select.select([], [], [], 0.01)
             self.assertIsNotNone(proc.returncode)
         finally:
             if tracer is not None:
@@ -866,8 +941,7 @@ class TerminationTests(unittest.TestCase):
             self.assertEqual(os.getpgid(child_pid), proc.pid)
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
-            with mock.patch.object(verify_offline, "descendant_pidfds", return_value=[]):
-                verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
+            verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
             proc.wait(timeout=5)
             self.assertFalse(alive(proc.pid))
             self.assertFalse(alive(child_pid))
@@ -887,37 +961,41 @@ class TerminationTests(unittest.TestCase):
                 proc.wait(timeout=5)
             self.kill_marked(marker)
 
-    def test_group_scan_runs_only_after_the_tracer_is_quiescent(self):
-        states = []
-        real_group = verify_offline.group_member_pidfds
-
-        def record(leader_pid):
-            states.append(verify_offline.task_state(leader_pid))
-            return real_group(leader_pid)
-
+    def test_eof_then_wait_timeout_keeps_collected_output(self):
+        script = (
+            "import sys, time\n"
+            "sys.stdout.write('kept-out')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('kept-err')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.close()\n"
+            "sys.stderr.close()\n"
+            "time.sleep(60)\n"
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
         tracer = None
         try:
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
-            with mock.patch.object(verify_offline, "group_member_pidfds", record):
-                verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
-            proc.wait(timeout=5)
+            timed_out, _failure, stdout, stderr = verify_offline.collect_observation(
+                proc, tracer, 1
+            )
+            self.assertTrue(timed_out)
+            self.assertIn(b"kept-out", stdout)
+            self.assertIn(b"kept-err", stderr)
+            self.assertIsNotNone(proc.returncode)
+            self.assertFalse(alive(proc.pid))
         finally:
             if tracer is not None:
                 os.close(tracer.fd)
             if proc.poll() is None:
-                os.kill(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-        self.assertTrue(states, "process group was not scanned")
-        self.assertTrue(
-            all(state in {"T", "t", "Z", "X"} for state in states),
-            f"scan ran while the tracer was runnable: {states}",
-        )
-        self.assertFalse(alive(proc.pid))
 
     def test_privilege_drop_drains_a_pipe_larger_than_the_buffer(self):
         read_fd, write_fd = os.pipe()

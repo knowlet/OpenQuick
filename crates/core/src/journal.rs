@@ -15,6 +15,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use crate::{
     Approver, ControlPlane, EffectKind, Error, ExecutionPermit, Identity, Outcome, PrincipalId,
     RequestId, RequestState, SessionId, SessionScope, TenantId, ToolRequest,
@@ -136,10 +139,14 @@ impl JournaledControlPlane {
     /// error. After an indeterminate append, do not infer the operation's
     /// result from the previous instance's in-memory state.
     pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalEvent>), JournalError> {
-        let events = JournalWriter::read_all(path.as_ref())?;
+        // One handle creates the file when it is absent, replays that same
+        // descriptor, and keeps it for later appends. A metadata or read error
+        // is returned; it is not treated as an empty history.
+        let mut journal = JournalWriter::open(path)?;
+        let events = journal.read_replay()?;
         let mut core = ControlPlane::new();
-        let outstanding = replay_events(&mut core, &events)?;
-        let journal = JournalWriter::open(path)?;
+        let mut outstanding = BTreeMap::new();
+        replay_events(&mut core, &mut outstanding, &events)?;
         Ok((
             Self {
                 core,
@@ -303,6 +310,9 @@ struct JournalWriter {
     poisoned: bool,
     #[cfg(test)]
     faults: AppendFaults,
+    /// Successful and injected sync attempts: `[append, rollback]`.
+    #[cfg(test)]
+    sync_counts: [u32; 2],
 }
 
 #[cfg(test)]
@@ -318,6 +328,11 @@ struct AppendFaults {
     fail_restore_sync: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static INJECT_METADATA_FAILURE: Cell<bool> = const { Cell::new(false) };
+}
+
 impl JournalWriter {
     fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         if let Some(parent) = path.as_ref().parent()
@@ -326,17 +341,26 @@ impl JournalWriter {
             fs::create_dir_all(parent)?;
         }
         let mut options = OpenOptions::new();
-        options.create(true).append(true).read(true);
+        // Read and write on one handle, then seek to EOF before each append.
+        // Windows append mode does not grant FILE_WRITE_DATA, so `set_len`
+        // cannot roll a partial record back and the writer poisons a file
+        // that is still writable.
+        options.read(true).write(true).create(true);
         // Records hold tenant request arguments and principal IDs: create the
         // file owner-only from the start, not at the process umask.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path)?;
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        owner_only(&file)?;
+        file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
             poisoned: false,
             #[cfg(test)]
             faults: AppendFaults::default(),
+            #[cfg(test)]
+            sync_counts: [0, 0],
         })
     }
 
@@ -367,6 +391,7 @@ impl JournalWriter {
     }
 
     fn write_record(&mut self, record: &[u8]) -> Result<(), JournalError> {
+        self.file.seek(SeekFrom::End(0))?;
         #[cfg(test)]
         if let Some(partial) = self.faults.partial_write.take() {
             let written = partial.min(record.len());
@@ -376,11 +401,41 @@ impl JournalWriter {
             return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full").into());
         }
         self.file.write_all(record)?;
+        self.sync_file(false)
+    }
+
+    /// Append sync (`restore == false`) and rollback sync share this path.
+    /// Test faults replace the `sync_all` result and count the attempt, so
+    /// dropping either call is visible to the tests.
+    fn sync_file(&mut self, restore: bool) -> Result<(), JournalError> {
         #[cfg(test)]
-        if self.faults.fail_sync {
-            self.faults.fail_sync = false;
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "sync failed").into());
+        {
+            let index = usize::from(restore);
+            self.sync_counts[index] += 1;
+            let fail = if restore {
+                let fail = self.faults.fail_restore_sync;
+                if fail {
+                    self.faults.fail_restore_sync = false;
+                }
+                fail
+            } else {
+                let fail = self.faults.fail_sync;
+                if fail {
+                    self.faults.fail_sync = false;
+                }
+                fail
+            };
+            if fail {
+                let message = if restore {
+                    "truncate sync failed"
+                } else {
+                    "sync failed"
+                };
+                return Err(io::Error::new(io::ErrorKind::StorageFull, message).into());
+            }
         }
+        #[cfg(not(test))]
+        let _ = restore;
         self.file.sync_all()?;
         Ok(())
     }
@@ -405,48 +460,71 @@ impl JournalWriter {
         }
         self.file.set_len(boundary)?;
         self.file.seek(SeekFrom::Start(boundary))?;
-        #[cfg(test)]
-        if self.faults.fail_restore_sync {
-            self.faults.fail_restore_sync = false;
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "truncate sync failed").into());
-        }
-        self.file.sync_all()?;
-        Ok(())
+        self.sync_file(true)
     }
 
-    fn read_all(path: &Path) -> Result<Vec<JournalEvent>, JournalError> {
-        if !path.exists() {
-            return Ok(Vec::new());
+    fn read_replay(&mut self) -> Result<Vec<JournalEvent>, JournalError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        #[cfg(test)]
+        if INJECT_METADATA_FAILURE.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("injected metadata failure").into());
         }
-        let mut file = File::open(path)?;
-        let mut events = Vec::new();
-        if file.metadata()?.len() == 0 {
-            return Ok(events);
-        }
-        // A torn header is a torn first append (UnexpectedEof, like a torn
-        // record); any other header is not this format.
-        let mut header = [0_u8; 4];
-        file.read_exact(&mut header)?;
-        if &header != MAGIC {
-            return Err(JournalError::InvalidFormat);
-        }
-        loop {
-            let mut len_buf = [0_u8; 4];
-            // EOF is valid only before a new record starts. A partial length
-            // prefix must not be accepted and later appended to as a clean journal.
-            match file.read_exact(&mut len_buf[..1]) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(err) => return Err(err.into()),
-            }
-            file.read_exact(&mut len_buf[1..])?;
-            let len = checked_record_len(u32::from_be_bytes(len_buf) as usize)? as usize;
-            let mut payload = vec![0_u8; len];
-            file.read_exact(&mut payload)?;
-            events.push(decode_event(&payload)?);
-        }
+        let events = if self.file.metadata()?.len() == 0 {
+            Vec::new()
+        } else {
+            read_events(&mut self.file)?
+        };
+        self.file.seek(SeekFrom::End(0))?;
         Ok(events)
     }
+
+    #[cfg(test)]
+    fn read_all(path: &Path) -> Result<Vec<JournalEvent>, JournalError> {
+        let mut file = File::open(path)?;
+        if file.metadata()?.len() == 0 {
+            return Ok(Vec::new());
+        }
+        read_events(&mut file)
+    }
+}
+
+#[cfg(unix)]
+fn owner_only(file: &File) -> Result<(), JournalError> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = file.metadata()?.permissions();
+    if permissions.mode() & 0o077 != 0 {
+        let mut tightened = permissions;
+        tightened.set_mode(0o600);
+        file.set_permissions(tightened)?;
+    }
+    Ok(())
+}
+
+fn read_events(file: &mut File) -> Result<Vec<JournalEvent>, JournalError> {
+    // A torn header is a torn first append (UnexpectedEof, like a torn
+    // record); any other header is not this format.
+    let mut header = [0_u8; 4];
+    file.read_exact(&mut header)?;
+    if &header != MAGIC {
+        return Err(JournalError::InvalidFormat);
+    }
+    let mut events = Vec::new();
+    loop {
+        let mut len_buf = [0_u8; 4];
+        // EOF is valid only before a new record starts. A partial length
+        // prefix must not be accepted and later appended to as a clean journal.
+        match file.read_exact(&mut len_buf[..1]) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+        file.read_exact(&mut len_buf[1..])?;
+        let len = checked_record_len(u32::from_be_bytes(len_buf) as usize)? as usize;
+        let mut payload = vec![0_u8; len];
+        file.read_exact(&mut payload)?;
+        events.push(decode_event(&payload)?);
+    }
+    Ok(events)
 }
 
 fn checked_record_len(len: usize) -> Result<u32, JournalError> {
@@ -501,9 +579,9 @@ pub fn decode_events(bytes: &[u8]) -> Result<Vec<JournalEvent>, JournalError> {
 
 pub fn replay_events(
     core: &mut ControlPlane,
+    permits: &mut PermitMap,
     events: &[JournalEvent],
-) -> Result<BTreeMap<(SessionScope, RequestId), ExecutionPermit>, JournalError> {
-    let mut permits: BTreeMap<(SessionScope, RequestId), ExecutionPermit> = BTreeMap::new();
+) -> Result<(), JournalError> {
     for event in events {
         match event {
             JournalEvent::CreateSession(scope) => {
@@ -523,13 +601,15 @@ pub fn replay_events(
             }
             JournalEvent::Finish { request, outcome } => {
                 let key = (request.scope().clone(), request.id().clone());
-                let permit = permits.get(&key).ok_or(JournalError::InvalidFormat)?;
-                if permit.request() != request {
-                    return Err(JournalError::InvalidFormat);
+                let permit = match permits.get(&key) {
+                    Some(permit) if permit.request() == request => permit.clone(),
+                    _ => return Err(JournalError::InvalidFormat),
+                };
+                permits.remove(&key);
+                if let Err(err) = core.finish(&permit, *outcome) {
+                    permits.insert(key, permit);
+                    return Err(JournalError::Replay(err));
                 }
-                let permit = permits.remove(&key).ok_or(JournalError::InvalidFormat)?;
-                core.finish(&permit, *outcome)
-                    .map_err(JournalError::Replay)?;
             }
             JournalEvent::CancelRequest { scope, id } => {
                 core.cancel_request(scope, id)
@@ -547,7 +627,7 @@ pub fn replay_events(
             }
         }
     }
-    Ok(permits)
+    Ok(())
 }
 
 fn encode_event(event: &JournalEvent) -> Result<Vec<u8>, JournalError> {
@@ -941,9 +1021,18 @@ mod tests {
         let failed = scope("tenant-1", "session-unsynced");
         plane.create_session(kept.clone()).unwrap();
         let boundary = file_len(&path);
+        assert_eq!(
+            plane.journal.sync_counts[0], 1,
+            "append sync was not invoked"
+        );
 
+        let append_syncs = plane.journal.sync_counts[0];
         plane.journal.faults.fail_sync = true;
         let err = plane.create_session(failed.clone()).unwrap_err();
+        assert!(
+            plane.journal.sync_counts[0] > append_syncs,
+            "failed append did not invoke sync"
+        );
         assert!(storage_full(&err), "{err}");
         assert!(matches!(
             plane.session_cancelled(&failed),
@@ -1003,12 +1092,17 @@ mod tests {
         let path = temp_path("poison-sync");
         let mut plane = JournaledControlPlane::open(&path).unwrap();
         let failed = scope("tenant-1", "session-poison-sync");
+        let rollback_syncs = plane.journal.sync_counts[1];
         plane.journal.faults.fail_sync = true;
         plane.journal.faults.fail_restore_sync = true;
         assert!(matches!(
             plane.create_session(failed.clone()),
             Err(JournalError::IndeterminateAppend)
         ));
+        assert!(
+            plane.journal.sync_counts[1] > rollback_syncs,
+            "rollback sync was not invoked"
+        );
         assert!(matches!(
             plane.session_cancelled(&failed),
             Err(Error::UnknownSession)
@@ -1138,6 +1232,28 @@ mod tests {
             recovered.state(request.scope(), request.id()).unwrap(),
             RequestState::Succeeded
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn metadata_failure_during_recovery_keeps_history() {
+        let path = temp_path("metadata-failure");
+        let session = scope("tenant-1", "session-1");
+        {
+            let mut plane = JournaledControlPlane::open(&path).unwrap();
+            plane.create_session(session.clone()).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        super::INJECT_METADATA_FAILURE.with(|flag| flag.set(true));
+        let err = JournaledControlPlane::recover(&path).unwrap_err();
+        assert!(matches!(err, JournalError::Io(_)), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(events, vec![JournalEvent::CreateSession(session.clone())]);
+        assert!(matches!(
+            plane.create_session(session),
+            Err(JournalError::Replay(Error::SessionExists))
+        ));
         std::fs::remove_file(&path).unwrap();
     }
 }

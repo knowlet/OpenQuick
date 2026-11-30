@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use openquick_core::journal::{
     JournalError, JournalEvent, JournaledControlPlane, MAX_RECORD_LEN, decode_events,
     encode_events, replay_events,
@@ -160,7 +162,9 @@ fn memory_replay_matches_direct_operations() {
         },
     ];
     let mut replayed = ControlPlane::new();
-    assert!(replay_events(&mut replayed, &events).unwrap().is_empty());
+    let mut permits = BTreeMap::new();
+    replay_events(&mut replayed, &mut permits, &events).unwrap();
+    assert!(permits.is_empty());
     assert_eq!(
         replayed.state(request.scope(), request.id()).unwrap(),
         direct.state(request.scope(), request.id()).unwrap()
@@ -429,13 +433,20 @@ fn replay_finish_rejects_a_different_recorded_request() {
         outcome: Outcome::Succeeded,
     });
     let mut core = ControlPlane::new();
+    let mut permits = BTreeMap::new();
     assert!(matches!(
-        replay_events(&mut core, &mismatched),
+        replay_events(&mut core, &mut permits, &mismatched),
         Err(JournalError::InvalidFormat)
     ));
     assert_eq!(
         core.state(request.scope(), request.id()).unwrap(),
         RequestState::Executing
+    );
+    assert_eq!(permits.len(), 1);
+    assert_eq!(
+        permits.values().next().unwrap().request(),
+        &request,
+        "a rejected finish must leave the in-flight permit with the caller"
     );
 
     let mut matched = prefix;
@@ -444,7 +455,9 @@ fn replay_finish_rejects_a_different_recorded_request() {
         outcome: Outcome::Succeeded,
     });
     let mut core = ControlPlane::new();
-    assert!(replay_events(&mut core, &matched).unwrap().is_empty());
+    let mut permits = BTreeMap::new();
+    replay_events(&mut core, &mut permits, &matched).unwrap();
+    assert!(permits.is_empty());
     assert_eq!(
         core.state(request.scope(), request.id()).unwrap(),
         RequestState::Succeeded
@@ -574,5 +587,42 @@ fn new_journal_files_are_owner_only() {
     drop(plane);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "journal mode {mode:o}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn precreated_group_readable_journal_is_tightened_before_append() {
+    use std::os::unix::fs::PermissionsExt;
+    let path =
+        std::env::temp_dir().join(format!("openquick-mode-precreated-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, []).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path, perms).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let mut plane = JournaledControlPlane::open(&path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "open left mode {mode:o}");
+    let session = scope("tenant-1", "session-1");
+    plane.create_session(session.clone()).unwrap();
+    drop(plane);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "append left mode {mode:o}");
+
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&path, perms).unwrap();
+    let (plane, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(events, vec![JournalEvent::CreateSession(session)]);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "recover left mode {mode:o}");
+    drop(plane);
     std::fs::remove_file(&path).unwrap();
 }

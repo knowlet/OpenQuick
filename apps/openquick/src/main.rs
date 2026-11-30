@@ -5,8 +5,19 @@ use openquick_core::{
 use openquick_gateway::Gateway;
 use std::process::ExitCode;
 
+fn command_arguments() -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    for argument in std::env::args_os().skip(1) {
+        args.push(argument.into_string().ok()?);
+    }
+    Some(args)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(args) = command_arguments() else {
+        eprintln!("unsupported arguments; run openquick --help");
+        return ExitCode::from(2);
+    };
     match args.as_slice() {
         [] => {
             print_help();

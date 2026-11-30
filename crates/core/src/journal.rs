@@ -8,7 +8,9 @@
 //! re-issued on reload. This is not a crash-safe or multi-writer store; callers
 //! must serialize access. A crash can still leave a torn tail, which recovery
 //! rejects instead of repairing. The journal directory is trusted and owned by
-//! the process; concurrent modification of its entries is not supported.
+//! the process. Its path is resolved once at open, and that absolute path is
+//! used for every later read, rename, and directory sync. Concurrent
+//! modification of its entries is not supported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -145,9 +147,11 @@ impl JournaledControlPlane {
     /// error. After an indeterminate append, do not infer the operation's
     /// result from the previous instance's in-memory state.
     ///
-    /// The journal path is resolved through symlinks before the file is
-    /// opened, including a parent that is a symlink to a directory. Replay
-    /// then reads that opened file. A metadata or read error is returned; it
+    /// The journal path is resolved once, before the file is opened. Missing
+    /// parents are created, the parent directory is canonicalized, and an
+    /// existing final component is canonicalized too, so a symlink resolves to
+    /// its target. A parent that is a symlink to a directory is a directory.
+    /// Replay then reads that opened file. A metadata or read error is returned; it
     /// is not treated as an empty history. Permissions are changed only after
     /// the history replays, and only by replacing a group- or other-accessible
     /// file. An existing owner-only journal that already grants owner read and
@@ -372,7 +376,7 @@ thread_local! {
     static DURING_REPLAY: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
 }
 
-/// Parent directory descriptor and the basename opened through it.
+/// Directory descriptor and the absolute path resolved once at open.
 #[cfg(unix)]
 #[derive(Debug)]
 struct JournalLocation {
@@ -566,11 +570,12 @@ impl JournalWriter {
     ///
     /// On Unix, a group- or other-accessible file is not chmod'd: callers who
     /// opened it earlier would keep reading new records. The path was resolved
-    /// before this file was opened, so a symlink the caller opened stays a
-    /// symlink. The validated bytes are copied to a new file created with
-    /// `O_EXCL`, `fchmod`'d to mode `0600`, fsynced, and renamed over the
-    /// resolved basename. An already-private journal, including one that
-    /// grants owner read and write but is not exactly `0600`, keeps this
+    /// once before this file was opened, so a symlink the caller opened stays a
+    /// symlink and the replacement is renamed onto the target. The validated
+    /// bytes are copied to a new file created with `O_EXCL`, `fchmod`'d to
+    /// mode `0600`, fsynced, and renamed over that absolute path. An
+    /// already-private journal, including one that grants owner read and write
+    /// but is not exactly `0600`, keeps this
     /// opened descriptor and is not `fchmod`'d. A migrated journal appends to
     /// the new file's descriptor. The original file receives nothing further.
     ///
@@ -648,46 +653,44 @@ fn parent_directory(path: &Path) -> &Path {
     }
 }
 
-/// Resolve `path` before the journal is opened. A missing final component is
-/// the entry to create. A missing intermediate component is an error.
+/// Resolve `path` once, after creating any missing parent.
+///
+/// An existing final component is canonicalized, so a symlink becomes its
+/// target. A missing final component is the canonical parent joined with that
+/// file name. The result is absolute. Opening, migration, rename, and the
+/// journal directory sync all use it, including when the working directory
+/// changes later.
 #[cfg(unix)]
-fn resolve_journal_entry(path: &Path) -> Result<PathBuf, JournalError> {
-    let mut current = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {}
-            Ok(_) => return Ok(current),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
-            Err(err) => return Err(err.into()),
+fn resolve_journal_path(path: &Path) -> Result<PathBuf, JournalError> {
+    let name = path
+        .file_name()
+        .filter(|name| *name != "." && *name != "..")
+        .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
+    let parent = parent_directory(path);
+    ensure_directory_chain(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path).map_err(JournalError::from),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Ok(fs::canonicalize(parent)?.join(name))
         }
-        let linked = fs::read_link(&current)?;
-        current = if linked.is_absolute() {
-            linked
-        } else {
-            match current.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.join(linked),
-                _ => linked,
-            }
-        };
+        Err(err) => Err(err.into()),
     }
-    Err(io::Error::other("journal symlink cycle or chain exceeds 40 links").into())
 }
 
 #[cfg(unix)]
 fn prepare_journal_location(path: &Path) -> Result<JournalLocation, JournalError> {
-    let entry = resolve_journal_entry(path)?;
+    let entry = resolve_journal_path(path)?;
     let name = entry
         .file_name()
         .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
-    if name == "." || name == ".." {
-        return Err(io::Error::other("journal path has no file name").into());
-    }
-    let parent = parent_directory(&entry).to_path_buf();
-    ensure_directory_chain(&parent)?;
-    let directory = File::open(&parent)?;
+    let parent = entry
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
+    let directory = File::open(parent)?;
     Ok(JournalLocation {
         directory,
-        parent,
+        parent: parent.to_path_buf(),
         name: name.to_os_string(),
     })
 }
@@ -1875,6 +1878,122 @@ mod tests {
         drop(plane);
         let (_, events) = JournaledControlPlane::recover(&journal).unwrap();
         assert!(events.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_stays_in_the_directory_where_it_was_opened() {
+        let root = unique_dir("relative-cwd");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        let journal_a = dir_a.join("journal");
+        let journal_b = dir_b.join("journal");
+        let first = scope("tenant-1", "session-relative");
+        {
+            let mut plane = JournaledControlPlane::open(&journal_a).unwrap();
+            plane.create_session(first.clone()).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&journal_a).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&journal_a, perms).unwrap();
+        std::fs::write(&journal_b, b"unrelated-journal").unwrap();
+        let mut perms = std::fs::metadata(&journal_b).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&journal_b, perms).unwrap();
+
+        struct RestoreCwd(std::path::PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+                super::DURING_REPLAY.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let restore = RestoreCwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&dir_a).unwrap();
+        let next = dir_b.clone();
+        super::DURING_REPLAY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::env::set_current_dir(&next).unwrap();
+            }));
+        });
+        let (mut plane, events) =
+            JournaledControlPlane::recover(std::path::Path::new("journal")).unwrap();
+        assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+        let second = scope("tenant-1", "session-relative-2");
+        plane.create_session(second.clone()).unwrap();
+        drop(plane);
+        drop(restore);
+
+        assert_eq!(std::fs::read(&journal_b).unwrap(), b"unrelated-journal");
+        assert_eq!(
+            std::fs::metadata(&journal_a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (_, events) = JournaledControlPlane::recover(&journal_a).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                JournalEvent::CreateSession(first),
+                JournalEvent::CreateSession(second),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_through_a_missing_directory_keeps_the_symlink() {
+        let root = unique_dir("dotdot-link");
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let target = shared.join("journal");
+        let first = scope("tenant-1", "session-dotdot");
+        {
+            let mut plane = JournaledControlPlane::open(&target).unwrap();
+            plane.create_session(first.clone()).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&target, perms).unwrap();
+        let current = root.join("current");
+        std::os::unix::fs::symlink(&target, &current).unwrap();
+        let path = root.join("new").join("..").join("current");
+        assert!(!root.join("new").exists());
+        let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+        assert!(
+            std::fs::symlink_metadata(&current)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let second = scope("tenant-1", "session-dotdot-2");
+        plane.create_session(second.clone()).unwrap();
+        drop(plane);
+        let (_, events) = JournaledControlPlane::recover(&target).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                JournalEvent::CreateSession(first),
+                JournalEvent::CreateSession(second),
+            ]
+        );
+        assert!(
+            std::fs::symlink_metadata(&current)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

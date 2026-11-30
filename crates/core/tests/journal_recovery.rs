@@ -758,7 +758,59 @@ fn recovery_through_a_symlink_keeps_the_link_and_the_target() {
 #[cfg(target_os = "linux")]
 #[test]
 fn parent_directory_sync_failure_blocks_the_retry_too() {
+    if std::env::var_os("OPENQUICK_DIRSYNC_CHILD").is_some() {
+        parent_directory_sync_failure_body();
+        return;
+    }
+    // A runner with CAP_DAC_OVERRIDE, including root, can open a mode 0000
+    // directory. Drop to an unprivileged owner so the denial is the kernel's.
+    if effective_uid() == 0 {
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import os, pwd, sys\n\
+                 user = pwd.getpwnam('nobody')\n\
+                 os.setgroups([])\n\
+                 os.setgid(user.pw_gid)\n\
+                 os.setuid(user.pw_uid)\n\
+                 if os.geteuid() != user.pw_uid:\n\
+                 \traise SystemExit('privilege drop failed')\n\
+                 os.execv(sys.argv[1], [sys.argv[1], '--exact', 'parent_directory_sync_failure_blocks_the_retry_too'])\n",
+            )
+            .arg(std::env::current_exe().unwrap())
+            .env("OPENQUICK_DIRSYNC_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed") && stdout.contains("0 failed"),
+            "status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        return;
+    }
+    parent_directory_sync_failure_body();
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    for line in status.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("Uid:") {
+            continue;
+        }
+        let _real = parts.next().unwrap();
+        return parts.next().unwrap().parse().unwrap();
+    }
+    panic!("Uid line missing from /proc/self/status");
+}
+
+#[cfg(target_os = "linux")]
+fn parent_directory_sync_failure_body() {
     use std::io::ErrorKind;
+    use std::io::{Read, Seek};
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch_dir("dir-sync");
     let path = dir.join("journal");
@@ -771,6 +823,7 @@ fn parent_directory_sync_failure_blocks_the_retry_too() {
     perms.set_mode(0o644);
     std::fs::set_permissions(&path, perms).unwrap();
     let before = std::fs::read(&path).unwrap();
+    let mut held = std::fs::File::open(&path).unwrap();
 
     struct Restore {
         dir: std::path::PathBuf,
@@ -782,9 +835,12 @@ fn parent_directory_sync_failure_blocks_the_retry_too() {
             std::fs::set_permissions(&self.dir, perms).unwrap();
         }
     }
-    let _restore = Restore { dir: dir.clone() };
+    let restore = Restore { dir: dir.clone() };
+    // Mode 0000 is unopenable for the owner. The directory descriptor is
+    // required before migration, so a failed open leaves the journal inode
+    // and its mode untouched.
     let mut perms = std::fs::metadata(&dir).unwrap().permissions();
-    perms.set_mode(0o300);
+    perms.set_mode(0o000);
     std::fs::set_permissions(&dir, perms).unwrap();
 
     for _ in 0..2 {
@@ -793,15 +849,22 @@ fn parent_directory_sync_failure_blocks_the_retry_too() {
             matches!(err, JournalError::Io(ref io) if io.kind() == ErrorKind::PermissionDenied),
             "{err}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        held.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let mut got = Vec::new();
+        held.read_to_end(&mut got).unwrap();
+        assert_eq!(got, before);
+        assert_eq!(held.metadata().unwrap().permissions().mode() & 0o777, 0o644);
     }
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    drop(_restore);
+    drop(restore);
+    assert_eq!(mode_bits(&path), 0o644);
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("journal")]);
 
     let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+    assert_eq!(mode_bits(&path), 0o600);
     assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
     let second = scope("tenant-1", "session-2");
     plane.create_session(second.clone()).unwrap();

@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::{
     Approver, ControlPlane, EffectKind, Error, ExecutionPermit, Identity, Outcome, PrincipalId,
@@ -131,7 +131,7 @@ impl JournaledControlPlane {
         if journal.len()? != 0 {
             return Err(JournalError::NotEmpty);
         }
-        journal.seal_private(path)?;
+        journal.seal_private()?;
         Ok(Self {
             core: ControlPlane::new(),
             journal,
@@ -144,12 +144,16 @@ impl JournaledControlPlane {
     /// error. After an indeterminate append, do not infer the operation's
     /// result from the previous instance's in-memory state.
     ///
-    /// The file is opened once. A metadata or read error is returned; it is
-    /// not treated as an empty history. Permissions are changed only after
-    /// the history replays. On Unix that change replaces the resolved target
-    /// of a group- or other-accessible inode instead of calling `chmod` on
-    /// it, and this open is not usable until that target's parent directory
-    /// has been synced.
+    /// The journal path is resolved through symlinks before the file is
+    /// opened. On Linux that open, a later migration, and the directory
+    /// fsync all use one parent-directory descriptor and the target's
+    /// basename. Replay then reads the inode that descriptor opened. A
+    /// metadata or read error is returned; it is not treated as an empty
+    /// history. Permissions are changed only after the history replays, and
+    /// only by replacing a group- or other-accessible inode. An existing
+    /// owner-only journal that already grants owner read and write keeps its
+    /// mode. This open is not usable until the target's parent directory, and
+    /// the parent of every directory this open created, have been synced.
     pub fn recover(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalEvent>), JournalError> {
         let path = path.as_ref();
         let mut journal = JournalWriter::open(path)?;
@@ -158,7 +162,7 @@ impl JournaledControlPlane {
         let mut core = ControlPlane::new();
         let mut outstanding = BTreeMap::new();
         replay_events(&mut core, &mut outstanding, &events)?;
-        journal.seal_private(path)?;
+        journal.seal_private()?;
         Ok((
             Self {
                 core,
@@ -320,6 +324,11 @@ impl JournaledControlPlane {
 struct JournalWriter {
     file: File,
     poisoned: bool,
+    /// Directory descriptor and basename of the resolved journal entry.
+    /// Migration and the parent fsync use this descriptor, not a path looked
+    /// up again after replay.
+    #[cfg(unix)]
+    location: JournalLocation,
     #[cfg(test)]
     faults: AppendFaults,
     /// Successful and injected sync attempts: `[append, rollback]`.
@@ -351,42 +360,72 @@ thread_local! {
     /// production sync path consumes one.
     static DIRECTORY_SYNC_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Entries into the production parent-directory sync, including a retry
-    /// after an injected failure.
+    /// after an injected failure and a sync of a newly created ancestor.
     static DIRECTORY_SYNC_ATTEMPTS: Cell<u32> = const { Cell::new(0) };
+    /// Paths passed to the production directory sync, in order.
+    static SYNCED_DIRECTORIES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// When set, `fchmod` to 0600 fails with EPERM. Existing owner-only
+    /// journals must not call it.
+    static FAIL_FCHMOD: Cell<bool> = const { Cell::new(false) };
+    /// Runs once replay has the opened inode and before migration. Used to
+    /// retarget a symlink or replace the directory entry mid-recovery.
+    static DURING_REPLAY: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+
+/// Parent directory descriptor and the basename opened through it.
+#[cfg(unix)]
+#[derive(Debug)]
+struct JournalLocation {
+    directory: File,
+    parent: PathBuf,
+    name: std::ffi::OsString,
+    /// Parents of directories this open created, or that an earlier open
+    /// created and failed to sync. Synced before appends are accepted.
+    pending_directory_syncs: Vec<PathBuf>,
+    /// Marker naming those parents. Removed only after every sync succeeds,
+    /// so a later process finishes a sync this one did not.
+    directory_marker: Option<PathBuf>,
 }
 
 impl JournalWriter {
     fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
-        if let Some(parent) = path.as_ref().parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let mut options = OpenOptions::new();
-        // Unix keeps O_APPEND so an append-only (+a) inode can be opened and
-        // recovered. On an ordinary file, `set_len` restores a failed append.
-        // On a +a inode, Linux rejects `set_len` with EPERM, so rollback
-        // returns `IndeterminateAppend` and poisons the writer. Windows
-        // append mode does not grant FILE_WRITE_DATA, so that build uses a
-        // read/write handle and seeks to EOF before each record.
-        options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
-            options.append(true);
-            // Records hold tenant request arguments and principal IDs: create
-            // the file owner-only from the start, not at the process umask.
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let location = prepare_journal_location(path.as_ref())?;
+            let mut file = open_journal_entry(&location)?;
+            file.seek(SeekFrom::End(0))?;
+            Ok(Self {
+                file,
+                location,
+                poisoned: false,
+                #[cfg(test)]
+                faults: AppendFaults::default(),
+                #[cfg(test)]
+                sync_counts: [0, 0],
+            })
         }
-        let mut file = options.open(path)?;
-        file.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            file,
-            poisoned: false,
-            #[cfg(test)]
-            faults: AppendFaults::default(),
-            #[cfg(test)]
-            sync_counts: [0, 0],
-        })
+        #[cfg(not(unix))]
+        {
+            if let Some(parent) = path.as_ref().parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut options = OpenOptions::new();
+            // Windows append mode does not grant FILE_WRITE_DATA, so that
+            // build uses a read/write handle and seeks to EOF before each record.
+            options.read(true).write(true).create(true);
+            let mut file = options.open(path)?;
+            file.seek(SeekFrom::End(0))?;
+            Ok(Self {
+                file,
+                poisoned: false,
+                #[cfg(test)]
+                faults: AppendFaults::default(),
+                #[cfg(test)]
+                sync_counts: [0, 0],
+            })
+        }
     }
 
     fn len(&self) -> Result<u64, JournalError> {
@@ -512,6 +551,12 @@ impl JournalWriter {
     }
 
     fn read_replay(&mut self) -> Result<Vec<JournalEvent>, JournalError> {
+        #[cfg(all(test, unix))]
+        DURING_REPLAY.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback();
+            }
+        });
         self.file.seek(SeekFrom::Start(0))?;
         let len = self.recovery_len()?;
         let events = if len == 0 {
@@ -526,53 +571,64 @@ impl JournalWriter {
     /// Accept this descriptor for later appends.
     ///
     /// On Unix, a group- or other-accessible inode is not chmod'd: callers
-    /// who opened it earlier would keep reading new records. Symlinks are
-    /// resolved and the target directory entry is replaced, so the link the
-    /// caller opened stays a link. The validated bytes are copied to a new
-    /// inode created with `O_EXCL` in that entry's directory, `fchmod`'d to
-    /// mode `0600`, fsynced, and renamed over the resolved entry. An
-    /// already-private journal keeps this opened descriptor. A migrated
-    /// journal appends to the new inode's descriptor. The original inode
-    /// receives nothing further.
+    /// who opened it earlier would keep reading new records. The path was
+    /// resolved before this file was opened. The resolved directory entry is
+    /// replaced through the same parent descriptor, so a symlink the caller
+    /// opened stays a symlink. The validated bytes are copied to a new inode
+    /// created with `O_EXCL` in that directory, `fchmod`'d to mode `0600`,
+    /// fsynced, and renamed over the basename. The rename is refused when
+    /// that basename no longer names the opened inode. An already-private
+    /// journal, including one that grants owner read and write but is not
+    /// exactly `0600`, keeps this opened descriptor and is not `fchmod`'d. A
+    /// migrated journal appends to the new inode's descriptor. The original
+    /// inode receives nothing further.
     ///
-    /// Appends are not accepted until the parent directory of that entry has
-    /// been synced during this open. A failed sync leaves the new inode in
-    /// place when the rename already happened; the next open must sync the
-    /// directory again before it can append.
-    fn seal_private(&mut self, path: &Path) -> Result<(), JournalError> {
+    /// Appends are not accepted until the parent of every directory this open
+    /// created, and then the journal's own parent, have been synced. A failed
+    /// sync leaves a marker. The next open, including one in a new process,
+    /// syncs those directories again before it can append.
+    fn seal_private(&mut self) -> Result<(), JournalError> {
         #[cfg(unix)]
         {
-            let target = resolve_journal_entry(path)?;
-            self.migrate_if_shared(&target)?;
-            self.enforce_mode_0600()?;
-            self.sync_parent_directory(&target)?;
+            self.migrate_if_shared()?;
+            let pending = self.location.pending_directory_syncs.clone();
+            for parent in &pending {
+                sync_directory(parent)?;
+            }
+            sync_directory_fd(&self.location.directory, &self.location.parent)?;
+            if let Some(marker) = self.location.directory_marker.clone() {
+                remove_directory_marker(&marker)?;
+                self.location.directory_marker = None;
+            }
         }
-        #[cfg(not(unix))]
-        let _ = path;
         Ok(())
     }
 
     #[cfg(unix)]
-    fn migrate_if_shared(&mut self, path: &Path) -> Result<(), JournalError> {
-        use std::os::unix::fs::PermissionsExt;
+    fn migrate_if_shared(&mut self) -> Result<(), JournalError> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if self.file.metadata()?.permissions().mode() & 0o077 == 0 {
             return Ok(());
         }
-        let parent = parent_directory(path);
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
-        let tmp_path = parent.join(migration_name(file_name));
+        let opened_dev = self.file.metadata()?.dev();
+        let opened_ino = self.file.metadata()?.ino();
+        let tmp_name = migration_name(&self.location.name);
+        let tmp_path = entry_path(&self.location, &tmp_name);
+        let final_path = entry_path(&self.location, &self.location.name);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true).append(true);
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut fresh = options.open(&tmp_path)?;
+        nofollow(&mut options);
+        let mut fresh = match options.open(&tmp_path) {
+            Ok(file) => file,
+            Err(err) => return Err(err.into()),
+        };
         // `OpenOptions` mode is filtered by umask. `fchmod` is not, so the
         // replacement is 0600 even when umask would leave it unwritable.
-        if let Err(err) = fresh.set_permissions(fs::Permissions::from_mode(0o600)) {
+        if let Err(err) = set_mode_0600(&fresh) {
             drop(fresh);
             let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
+            return Err(err);
         }
         if let Err(err) = copy_validated_journal(&mut self.file, &mut fresh) {
             drop(fresh);
@@ -585,61 +641,27 @@ impl JournalWriter {
             let _ = fs::remove_file(&tmp_path);
             return Err(io::Error::other("replacement journal is not mode 0600").into());
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
+        let current = match fs::symlink_metadata(&final_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                drop(fresh);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+        };
+        if !current.is_file() || current.dev() != opened_dev || current.ino() != opened_ino {
+            drop(fresh);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(
+                io::Error::other("journal directory entry changed before migration").into(),
+            );
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
             drop(fresh);
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
         self.file = fresh;
-        Ok(())
-    }
-
-    /// `fchmod` an owner-only descriptor that umask created without owner
-    /// write. A group- or other-accessible inode is migrated instead; this
-    /// does not chmod it.
-    #[cfg(unix)]
-    fn enforce_mode_0600(&mut self) -> Result<(), JournalError> {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = self.file.metadata()?.permissions().mode();
-        if mode & 0o777 == 0o600 {
-            return Ok(());
-        }
-        if mode & 0o077 != 0 {
-            return Err(io::Error::other("journal is still group- or other-accessible").into());
-        }
-        self.file
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        self.file.sync_all()?;
-        let mode = self.file.metadata()?.permissions().mode();
-        if mode & 0o777 != 0o600 {
-            return Err(io::Error::other("journal mode is not 0600").into());
-        }
-        Ok(())
-    }
-
-    /// Sync the directory that contains the resolved journal entry.
-    ///
-    /// The attempt is counted before the directory is opened, so a caller
-    /// that returns without reaching this function does not look like a
-    /// completed sync.
-    #[cfg(unix)]
-    fn sync_parent_directory(&self, path: &Path) -> Result<(), JournalError> {
-        #[cfg(test)]
-        DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(count.get() + 1));
-        let directory = File::open(parent_directory(path))?;
-        #[cfg(test)]
-        if DIRECTORY_SYNC_FAILURES.with(|count| {
-            let left = count.get();
-            if left == 0 {
-                false
-            } else {
-                count.set(left - 1);
-                true
-            }
-        }) {
-            return Err(io::Error::other("injected directory sync failure").into());
-        }
-        directory.sync_all()?;
         Ok(())
     }
 
@@ -661,12 +683,17 @@ fn parent_directory(path: &Path) -> &Path {
     }
 }
 
+/// Resolve `path` before the journal is opened. A missing final component is
+/// the entry to create. A missing intermediate component is an error.
 #[cfg(unix)]
-fn resolve_journal_entry(path: &Path) -> Result<std::path::PathBuf, JournalError> {
+fn resolve_journal_entry(path: &Path) -> Result<PathBuf, JournalError> {
     let mut current = path.to_path_buf();
     for _ in 0..40 {
-        if !fs::symlink_metadata(&current)?.file_type().is_symlink() {
-            return Ok(current);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {}
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err.into()),
         }
         let linked = fs::read_link(&current)?;
         current = if linked.is_absolute() {
@@ -679,6 +706,337 @@ fn resolve_journal_entry(path: &Path) -> Result<std::path::PathBuf, JournalError
         };
     }
     Err(io::Error::other("journal symlink cycle or chain exceeds 40 links").into())
+}
+
+#[cfg(unix)]
+fn prepare_journal_location(path: &Path) -> Result<JournalLocation, JournalError> {
+    let entry = resolve_journal_entry(path)?;
+    let name = entry
+        .file_name()
+        .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
+    if name == "." || name == ".." {
+        return Err(io::Error::other("journal path has no file name").into());
+    }
+    let parent = parent_directory(&entry).to_path_buf();
+    let durability = ensure_directory_chain(&parent)?;
+    let directory = File::open(&parent)?;
+    Ok(JournalLocation {
+        directory,
+        parent,
+        name: name.to_os_string(),
+        pending_directory_syncs: durability.parents,
+        directory_marker: durability.marker,
+    })
+}
+
+#[cfg(unix)]
+struct DirectoryDurability {
+    parents: Vec<PathBuf>,
+    marker: Option<PathBuf>,
+}
+
+/// Create missing parents of `directory` and remember each new directory's
+/// parent. The marker is written and its own parent is synced before any
+/// `mkdir`, and that marker sync is not one of the gating directory syncs.
+/// A marker left by an earlier failed open is loaded even when the
+/// directories already exist.
+#[cfg(unix)]
+fn ensure_directory_chain(directory: &Path) -> Result<DirectoryDurability, JournalError> {
+    let mut missing = Vec::new();
+    let mut cursor = directory.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                return Err(io::Error::other("journal parent is not a directory").into());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let parent = parent_directory(&cursor).to_path_buf();
+                if parent == cursor {
+                    return Err(err.into());
+                }
+                missing.push(cursor);
+                cursor = parent;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let anchor = cursor;
+    missing.reverse();
+    let marker_name = directory_marker_name(directory)?;
+    let mut marker = find_directory_marker(directory, &marker_name)?;
+    let mut parents = match &marker {
+        Some(path) => read_directory_marker(path)?,
+        None => Vec::new(),
+    };
+    if !missing.is_empty() {
+        for dir in &missing {
+            let parent = stable_absolute(parent_directory(dir))?;
+            if !parents.iter().any(|existing| existing == &parent) {
+                parents.push(parent);
+            }
+        }
+        let marker_path = anchor.join(&marker_name);
+        write_directory_marker(&marker_path, &parents)?;
+        sync_file_and_parent(&marker_path)?;
+        for dir in &missing {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        marker = Some(marker_path);
+    }
+    Ok(DirectoryDurability { parents, marker })
+}
+
+#[cfg(unix)]
+fn directory_marker_name(directory: &Path) -> Result<std::ffi::OsString, JournalError> {
+    use std::os::unix::ffi::OsStrExt;
+    let stable = stable_absolute(directory)?;
+    let hash = fnv1a64(stable.as_os_str().as_bytes());
+    Ok(std::ffi::OsString::from(format!(".oq-dirsync-{hash:016x}")))
+}
+
+#[cfg(unix)]
+fn stable_absolute(path: &Path) -> Result<PathBuf, JournalError> {
+    let mut suffix = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                let mut absolute = fs::canonicalize(&cursor).unwrap_or(cursor);
+                for part in suffix.iter().rev() {
+                    absolute.push(part);
+                }
+                return Ok(absolute);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(err.into());
+                };
+                suffix.push(name.to_os_string());
+                let parent = parent_directory(&cursor).to_path_buf();
+                if parent == cursor {
+                    return Err(err.into());
+                }
+                cursor = parent;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(unix)]
+fn find_directory_marker(
+    directory: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<Option<PathBuf>, JournalError> {
+    let mut cursor = directory.to_path_buf();
+    loop {
+        if fs::symlink_metadata(&cursor).is_ok() {
+            let candidate = cursor.join(name);
+            if fs::symlink_metadata(&candidate)
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        let parent = parent_directory(&cursor).to_path_buf();
+        if parent == cursor {
+            return Ok(None);
+        }
+        cursor = parent;
+    }
+}
+
+#[cfg(unix)]
+fn write_directory_marker(path: &Path, parents: &[PathBuf]) -> Result<(), JournalError> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = Vec::new();
+    for parent in parents {
+        bytes.extend_from_slice(parent.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_directory_marker(path: &Path) -> Result<Vec<PathBuf>, JournalError> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(path)?;
+    let mut parents = Vec::new();
+    for part in bytes.split(|byte| *byte == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        parents.push(PathBuf::from(std::ffi::OsString::from_vec(part.to_vec())));
+    }
+    Ok(parents)
+}
+
+/// Sync the marker and the directory that contains it. Neither counts as a
+/// gating directory sync: the marker only records work the gating syncs must
+/// still finish.
+#[cfg(unix)]
+fn sync_file_and_parent(path: &Path) -> Result<(), JournalError> {
+    File::open(path)?.sync_all()?;
+    let parent = parent_directory(path);
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_directory_marker(path: &Path) -> Result<(), JournalError> {
+    fs::remove_file(path)?;
+    File::open(parent_directory(path))?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_journal_entry(location: &JournalLocation) -> Result<File, JournalError> {
+    let path = entry_path(location, &location.name);
+    let mut creating = OpenOptions::new();
+    creating
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .append(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut creating, 0o600);
+    nofollow(&mut creating);
+    match creating.open(&path) {
+        Ok(file) => {
+            // `OpenOptions` mode is filtered by umask. A newly created journal
+            // is exactly 0600. An existing owner-only file is not changed.
+            if let Err(err) = set_mode_0600(&file) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(err);
+            }
+            if let Err(err) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(err.into());
+            }
+            Ok(file)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = OpenOptions::new();
+            existing.read(true).write(true).append(true);
+            nofollow(&mut existing);
+            match existing.open(&path) {
+                Ok(file) => Ok(file),
+                Err(err) if is_symlink_loop(&err) => {
+                    Err(io::Error::other("journal path changed to a symlink before open").into())
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(err) if is_symlink_loop(&err) => {
+            Err(io::Error::other("journal path changed to a symlink before open").into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn is_symlink_loop(err: &io::Error) -> bool {
+    // Linux ELOOP. `ErrorKind::FilesystemLoop` is still unstable on the
+    // pinned toolchain. O_NOFOLLOW is applied only on Linux.
+    err.raw_os_error() == Some(40)
+}
+
+#[cfg(unix)]
+fn set_mode_0600(file: &File) -> Result<(), JournalError> {
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(test)]
+    if FAIL_FCHMOD.with(Cell::get) {
+        return Err(io::Error::from_raw_os_error(1).into());
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mode = file.metadata()?.permissions().mode();
+    if mode & 0o777 != 0o600 {
+        return Err(io::Error::other("journal mode is not 0600").into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn nofollow(options: &mut OpenOptions) {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux O_NOFOLLOW. Opening the entry through the parent descriptor
+        // must not follow a symlink that replaced it.
+        const O_NOFOLLOW: i32 = 0o400000;
+        std::os::unix::fs::OpenOptionsExt::custom_flags(options, O_NOFOLLOW);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = options;
+}
+
+#[cfg(unix)]
+fn entry_path(location: &JournalLocation, name: &std::ffi::OsStr) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        Path::new("/proc/self/fd")
+            .join(location.directory.as_raw_fd().to_string())
+            .join(name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        location.parent.join(name)
+    }
+}
+
+/// Sync a directory the open created. The attempt is counted before `fsync`,
+/// so a failed sync is visible to the retry.
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), JournalError> {
+    let directory = File::open(path)?;
+    sync_directory_fd(&directory, path)
+}
+
+#[cfg(unix)]
+fn sync_directory_fd(directory: &File, label: &Path) -> Result<(), JournalError> {
+    #[cfg(test)]
+    {
+        DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        SYNCED_DIRECTORIES.with(|paths| paths.borrow_mut().push(label.to_path_buf()));
+        if DIRECTORY_SYNC_FAILURES.with(|count| {
+            let left = count.get();
+            if left == 0 {
+                false
+            } else {
+                count.set(left - 1);
+                true
+            }
+        }) {
+            return Err(io::Error::other("injected directory sync failure").into());
+        }
+    }
+    #[cfg(not(test))]
+    let _ = label;
+    directory.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1157,6 +1515,20 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    fn unique_dir(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "openquick-journal-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
     fn scope(tenant: &str, session: &str) -> SessionScope {
         SessionScope::new(
             TenantId::new(tenant).unwrap(),
@@ -1536,6 +1908,253 @@ mod tests {
             ]
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_journal_is_recovered_when_fchmod_is_denied() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::FAIL_FCHMOD.with(|flag| flag.set(false));
+            }
+        }
+        let _reset = Reset;
+        super::FAIL_FCHMOD.with(|flag| flag.set(false));
+        let path = temp_path("owner-only-fchmod");
+        let first = scope("tenant-a", "session-fchmod");
+        {
+            let mut plane = JournaledControlPlane::open(&path).unwrap();
+            plane.create_session(first.clone()).unwrap();
+        }
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&path, perms).unwrap();
+        super::FAIL_FCHMOD.with(|flag| flag.set(true));
+        let (mut plane, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let second = scope("tenant-a", "session-fchmod-2");
+        plane.create_session(second.clone()).unwrap();
+        drop(plane);
+        let (_, events) = JournaledControlPlane::recover(&path).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                JournalEvent::CreateSession(first),
+                JournalEvent::CreateSession(second),
+            ]
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_retargeted_during_replay_does_not_replace_the_new_target() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::DURING_REPLAY.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _clear = Clear;
+        let dir = unique_dir("retarget");
+        let history = dir.join("history");
+        let other = dir.join("other");
+        let current = dir.join("current");
+        let first = scope("tenant-1", "session-retarget");
+        {
+            let mut plane = JournaledControlPlane::open(&history).unwrap();
+            plane.create_session(first.clone()).unwrap();
+        }
+        let mut perms = std::fs::metadata(&history).unwrap().permissions();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&history, perms).unwrap();
+        let original_ino = std::fs::metadata(&history).unwrap().ino();
+        std::fs::write(&other, b"not-the-journal").unwrap();
+        std::os::unix::fs::symlink(&history, &current).unwrap();
+        let retarget_current = current.clone();
+        let retarget_other = other.clone();
+        super::DURING_REPLAY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&retarget_current).unwrap();
+                std::os::unix::fs::symlink(&retarget_other, &retarget_current).unwrap();
+            }));
+        });
+        let (mut plane, events) = JournaledControlPlane::recover(&current).unwrap();
+        super::DURING_REPLAY.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(events, vec![JournalEvent::CreateSession(first.clone())]);
+        assert_eq!(std::fs::read(&other).unwrap(), b"not-the-journal");
+        assert_eq!(std::fs::read_link(&current).unwrap(), other);
+        assert!(
+            std::fs::symlink_metadata(&current)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&history).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_ne!(std::fs::metadata(&history).unwrap().ino(), original_ino);
+        let second = scope("tenant-1", "session-retarget-2");
+        plane.create_session(second.clone()).unwrap();
+        drop(plane);
+        let (_, events) = JournaledControlPlane::recover(&history).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                JournalEvent::CreateSession(first),
+                JournalEvent::CreateSession(second),
+            ]
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), b"not-the-journal");
+        let err = JournaledControlPlane::recover(&current).unwrap_err();
+        assert!(
+            matches!(err, JournalError::InvalidFormat),
+            "the retargeted name was recovered as a journal: {err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_aborts_when_the_directory_entry_inode_changes() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::DURING_REPLAY.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _clear = Clear;
+        let dir = unique_dir("inode");
+        let history = dir.join("history");
+        let saved = dir.join("saved");
+        let first = scope("tenant-1", "session-inode");
+        {
+            let mut plane = JournaledControlPlane::open(&history).unwrap();
+            plane.create_session(first).unwrap();
+        }
+        let mut perms = std::fs::metadata(&history).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&history, perms).unwrap();
+        let before = std::fs::read(&history).unwrap();
+        let replace_history = history.clone();
+        let replace_saved = saved.clone();
+        super::DURING_REPLAY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&replace_history, &replace_saved).unwrap();
+                std::fs::write(&replace_history, b"replacement").unwrap();
+            }));
+        });
+        let err = JournaledControlPlane::recover(&history).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("journal directory entry changed before migration"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&saved).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_directory_parents_are_synced_before_append_and_on_retry() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(0));
+                super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+                super::SYNCED_DIRECTORIES.with(|paths| paths.borrow_mut().clear());
+            }
+        }
+        let _reset = Reset;
+        let root = unique_dir("nested");
+        let journal = root.join("a").join("b").join("journal");
+        super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(0));
+        super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+        super::SYNCED_DIRECTORIES.with(|paths| paths.borrow_mut().clear());
+        let mut plane = JournaledControlPlane::open(&journal).unwrap();
+        let synced = super::SYNCED_DIRECTORIES.with(|paths| paths.borrow().clone());
+        let root_real = std::fs::canonicalize(&root).unwrap();
+        let created_a = root_real.join("a");
+        let created_b = created_a.join("b");
+        let canonical: Vec<_> = synced
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(
+            canonical,
+            vec![root_real.clone(), created_a.clone(), created_b.clone()],
+            "synced {synced:?}"
+        );
+        let first = scope("tenant-1", "session-nested");
+        plane.create_session(first.clone()).unwrap();
+        drop(plane);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let root = unique_dir("nested-retry");
+        let journal = root.join("a").join("b").join("journal");
+        super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(1));
+        super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+        super::SYNCED_DIRECTORIES.with(|paths| paths.borrow_mut().clear());
+        let err = JournaledControlPlane::open(&journal).unwrap_err();
+        match err {
+            JournalError::Io(err) => {
+                assert_eq!(err.to_string(), "injected directory sync failure", "{err}");
+            }
+            other => panic!("expected injected directory sync failure, got {other}"),
+        }
+        assert_eq!(super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.get()), 1);
+        assert!(root.join("a").join("b").is_dir());
+        assert!(
+            std::fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".oq-dirsync-")
+            }),
+            "a failed directory sync left no marker for the retry"
+        );
+        super::DIRECTORY_SYNC_FAILURES.with(|count| count.set(0));
+        super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.set(0));
+        super::SYNCED_DIRECTORIES.with(|paths| paths.borrow_mut().clear());
+        let plane = JournaledControlPlane::open(&journal).unwrap();
+        let synced = super::SYNCED_DIRECTORIES.with(|paths| paths.borrow().clone());
+        let root_real = std::fs::canonicalize(&root).unwrap();
+        let canonical: Vec<_> = synced
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap())
+            .collect();
+        assert_eq!(
+            canonical,
+            vec![
+                root_real.clone(),
+                root_real.join("a"),
+                root_real.join("a").join("b"),
+            ],
+            "retry synced {synced:?}"
+        );
+        assert_eq!(super::DIRECTORY_SYNC_ATTEMPTS.with(|count| count.get()), 3);
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".oq-dirsync-")
+        }));
+        drop(plane);
+        let (_, events) = JournaledControlPlane::recover(&journal).unwrap();
+        assert!(events.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

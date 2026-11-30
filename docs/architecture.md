@@ -64,6 +64,6 @@ A caller could submit the same semantic action with a different request ID. This
 
 ## Storage and deployment limits
 
-All state is in memory in one process. Restart loses sessions, requests, approvals and outcomes. No durable journal, persistence format, restart recovery, distributed consensus, multi-process coordination or power-loss guarantee is implemented. The core must not be connected to real external writes under an assumption of crash-safe duplicate prevention.
+`ControlPlane` keeps its state in memory. `JournaledControlPlane` can replay that state from an append-only file after a restart. The journal is a single-writer file: a crash can leave a torn tail, which recovery rejects, and there is no multi-writer exclusion, distributed consensus, or power-loss guarantee. The core must not be connected to real external writes under an assumption of crash-safe duplicate prevention.
 
 The CLI demo is synthetic and does not run a model or tool. Future work must separately verify IdP integration, credential isolation, transport authentication and policy, cancellation races, safe retry behavior, per-session MicroVM isolation, network egress and BI behavior. This draft provides executable local invariants and an explicit closed integration boundary.

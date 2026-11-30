@@ -11,8 +11,9 @@
 //! the process. On Unix, a relative path is joined once to the working
 //! directory, and that absolute path is used for every later read, rename, and
 //! directory sync. A dangling journal symlink is followed once and a missing
-//! file is created. A link whose target ends in `/` or `/.` is rejected before
-//! anything is created. Concurrent modification of its entries is not supported.
+//! file is created. A link whose target ends in `/` or `/.` is rejected, and
+//! the rejected link's target is never created. Concurrent modification of its
+//! entries is not supported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -154,10 +155,10 @@ impl JournaledControlPlane {
     /// Other platforms pass the path through unchanged. Missing parents are
     /// created and the parent directory is canonicalized. An existing file is
     /// canonicalized. A symlink is read once and resolved against the directory
-    /// that contains it. A link whose target ends in `/` or `/.` is rejected
-    /// before anything is created. A missing file is created with the link left
-    /// in place. Following a 41st link is an error. A parent that is a symlink
-    /// to a directory is a directory.
+    /// that contains it. A link whose target ends in `/` or `/.` is rejected,
+    /// and the rejected link's target is never created. A missing file is
+    /// created with the link left in place. Following a 41st link is an error.
+    /// A parent that is a symlink to a directory is a directory.
     /// Replay then reads that opened file. A metadata or read error is returned; it
     /// is not treated as an empty history. Permissions are changed only after
     /// the history replays, and only by replacing a group- or other-accessible
@@ -665,8 +666,9 @@ fn parent_directory(path: &Path) -> &Path {
 /// This is Unix only. A relative path is joined to the working directory
 /// before any lookup. An existing file is canonicalized. A symlink is read
 /// once and resolved against the directory that contains it. A link whose
-/// target ends in `/` or `/.` is rejected before anything is created. A missing
-/// file is then created, and the link stays a link. The 41st link is an error.
+/// target ends in `/` or `/.` is rejected, and the rejected link's target is
+/// never created. A missing file is then created, and the link stays a link.
+/// The 41st link is an error.
 /// The result is absolute. Opening, migration, rename, and the journal
 /// directory sync all use it.
 #[cfg(unix)]

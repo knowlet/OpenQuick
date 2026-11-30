@@ -606,6 +606,60 @@ class TerminationTests(unittest.TestCase):
                 signal.signal(signal.SIGALRM, previous)
                 self.kill_marked(marker)
 
+    def test_group_pidfd_reaps_a_child_the_tree_walk_missed(self):
+        marker = f"openquick-observer-group-{os.getpid()}-{time.time_ns()}"
+        script = (
+            "import os, sys, time\n"
+            "write_fd = int(sys.argv[1])\n"
+            "marker = sys.argv[2]\n"
+            "child = os.fork()\n"
+            "if child == 0:\n"
+            "    os.close(write_fd)\n"
+            "    os.execv(sys.executable, [sys.executable, '-c', "
+            "'import time\\ntime.sleep(60)\\n# ' + marker])\n"
+            "os.write(write_fd, str(child).encode() + b'\\n')\n"
+            "os.close(write_fd)\n"
+            "time.sleep(60)\n"
+        )
+        read_fd, write_fd = os.pipe()
+        proc = None
+        tracer = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script, str(write_fd), marker],
+                pass_fds=(write_fd,),
+                start_new_session=True,
+            )
+            os.close(write_fd)
+            write_fd = -1
+            child_pid = int(os.read(read_fd, 64).split()[0])
+            os.close(read_fd)
+            read_fd = -1
+            self.assertTrue(alive(child_pid))
+            self.assertEqual(os.getpgid(child_pid), proc.pid)
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            with mock.patch.object(verify_offline, "descendant_pidfds", return_value=[]):
+                verify_offline.terminate_observation(proc, tracer)
+            proc.wait(timeout=5)
+            self.assertFalse(alive(proc.pid))
+            self.assertFalse(alive(child_pid))
+            self.assertFalse(self.marked_alive(marker))
+        finally:
+            if tracer is not None:
+                os.close(tracer.fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+            if read_fd >= 0:
+                os.close(read_fd)
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait(timeout=5)
+            self.kill_marked(marker)
+
     def test_keyboard_interrupt_during_pin_reaps_the_tracer(self):
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")

@@ -7,9 +7,10 @@ when thread mode is on, the flags include CLONE_THREAD, CLONE_UNTRACED is
 absent, the returned thread id has its own trace, and that trace ends with
 strace's terminal record. prlimit64 is a read only when its new-limit pointer
 is NULL. strace runs with --kill-on-exit, so a reparented tracee dies when the
-tracer is killed. Timeout and interrupt signal the tracer and its live
-descendants through pidfds kept only after a second start-time read matches;
-PID numbers recovered from trace files are not signaled. Executables are
+tracer is killed. Timeout and interrupt signal the tracer, its live descendants, and tasks
+still in its process group through pidfds kept only after a second
+start-time read matches. PID numbers recovered from trace files are not
+signaled. Executables are
 staged outside the evidence directory on a filesystem that allows execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
@@ -289,14 +290,62 @@ def signal_pidfd(fd):
         pass
 
 
+def process_group(stat_text):
+    """pgrp from a /proc/<pid>/stat line. comm may contain spaces and ')'."""
+    end = stat_text.rfind(")")
+    if end < 0:
+        return None
+    fields = stat_text[end + 2:].split()
+    if len(fields) < 3 or not fields[2].isdigit():
+        return None
+    group = int(fields[2])
+    return group if group > 1 else None
+
+
+def group_member_pidfds(leader_pid):
+    """Pin tasks whose process group is leader_pid, excluding the leader.
+
+    A child that strace has forked, but not yet attached, is still in the
+    tracer's group. Signaling that verified pidfd reaps it when a parent-PID
+    walk does not see it. The leader itself is signaled through the pidfd
+    already held.
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid == leader_pid:
+            continue
+        identity = task_identity(pid)
+        if identity is None:
+            continue
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        if process_group(stat_text) != leader_pid:
+            continue
+        fd = open_verified_pidfd(pid, identity[0])
+        if fd is not None:
+            found.append(fd)
+    return found
+
+
 def terminate_observation(process, tracer):
     """Kill the live observation through pidfds, not historical PID numbers.
 
     Descendants are pinned before the tracer is signaled, so a child that has
-    called setsid is still visible in the process tree. Two passes catch a
-    child forked while its parent is being signaled. Trace files are not read
-    here; a FIFO planted under the artifact prefix must not be able to block
-    cleanup, and an exited worker's PID must not be killed after reuse.
+    called setsid is still visible in the process tree. Tasks still in the
+    tracer's process group are pinned the same way, so a child the walk missed
+    is still signaled. Two passes catch a child forked while its parent is
+    being signaled. Trace files are not read here; a FIFO planted under the
+    artifact prefix must not be able to block cleanup, and an exited worker's
+    PID must not be killed after reuse.
     """
     for _ in range(2):
         identity = task_identity(process.pid)
@@ -308,6 +357,16 @@ def terminate_observation(process, tracer):
                 signal_pidfd(fd)
         finally:
             for fd in fds:
+                os.close(fd)
+        identity = task_identity(process.pid)
+        if identity is None or identity[0] != tracer.start:
+            break
+        group = group_member_pidfds(process.pid)
+        try:
+            for fd in group:
+                signal_pidfd(fd)
+        finally:
+            for fd in group:
                 os.close(fd)
     signal_pidfd(tracer.fd)
 

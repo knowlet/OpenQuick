@@ -2,7 +2,10 @@
 """Observe local Linux executables with strace; this is not a sandbox.
 
 Unknown syscalls fail closed. Only runtime reads, private memory, local thread
-coordination and stdout/stderr writes are accepted. Artifacts are retained.
+coordination and stdout/stderr writes are accepted. A clone is accepted only
+when thread mode is on, the flags include CLONE_THREAD, CLONE_UNTRACED is
+absent, and the returned thread id has its own trace. prlimit64 is a read
+only when its new-limit pointer is NULL. Artifacts are retained.
 """
 
 import argparse
@@ -22,7 +25,7 @@ READ_ONLY = set("""
 access faccessat faccessat2 stat lstat fstat newfstatat statx read pread64
 readv preadv preadv2 readlink readlinkat getdents getdents64 lseek close
 brk munmap mprotect mremap madvise arch_prctl set_tid_address set_robust_list
-rseq prlimit64 getrlimit getrandom rt_sigaction rt_sigprocmask rt_sigreturn
+rseq getrlimit getrandom rt_sigaction rt_sigprocmask rt_sigreturn
 sigaltstack poll ppoll select pselect6 sched_getaffinity sched_yield
 getpid getppid gettid getuid geteuid getgid getegid getresuid getresgid
 clock_gettime clock_getres gettimeofday time uname futex futex_waitv
@@ -39,6 +42,11 @@ EXPECTED_E2E_TESTS = {
     "simultaneous_begin_and_cancellation_have_only_legal_results",
     "simultaneous_finish_and_cancellation_have_only_legal_results",
 }
+
+# A resumed or completed clone/fork line. The captured id is the child.
+RECORDED_CHILD = re.compile(
+    r"^(?:<\.\.\. )?(?:clone3?|fork|vfork)\b.*\)\s+=\s+([1-9]\d*)\b"
+)
 
 
 def arguments(text):
@@ -66,8 +74,174 @@ def arguments(text):
     return result + [text[start:].strip()]
 
 
+def clone_flags(raw):
+    """Return decoded clone flags, or None when any bit is unnamed."""
+    match = re.search(r"\bflags=([^,)]*)", raw)
+    if match is None:
+        return None
+    flags = [flag.strip() for flag in match.group(1).split("|")]
+    if not flags or any(
+        not flag or flag[0].isdigit() or flag.lower().startswith("0x") for flag in flags
+    ):
+        return None
+    return set(flags)
+
+
+def returned_thread_id(returned):
+    """Positive id returned to the caller of a successful clone, else None."""
+    token = returned.split(maxsplit=1)[0]
+    if not token.isdigit():
+        return None
+    value = int(token)
+    return value if value > 0 else None
+
+
+def trace_paths(prefix):
+    """Per-task strace files for this observation, named prefix.<pid>."""
+    stem = prefix.name + "."
+    paths = []
+    for path in prefix.parent.glob(stem + "[0-9]*"):
+        suffix = path.name.removeprefix(stem)
+        if suffix.isdigit() and int(suffix) > 0:
+            paths.append(path)
+    return sorted(paths)
+
+
+def trace_ids(paths):
+    """Positive task ids encoded in trace filenames."""
+    found = set()
+    for path in paths:
+        suffix = path.name.rpartition(".")[2]
+        if suffix.isdigit():
+            value = int(suffix)
+            if value > 0:
+                found.add(value)
+    return found
+
+
+def traced_pids(paths):
+    """Task ids that are safe to signal. Never includes init."""
+    return {pid for pid in trace_ids(paths) if pid > 1}
+
+
+def pids_recorded_in_traces(paths):
+    """Child ids a trace says were created, even when that child has no file."""
+    pids = set()
+    for path in paths:
+        try:
+            text = path.read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = RECORDED_CHILD.match(line)
+            if match:
+                pid = int(match.group(1))
+                if pid > 1:
+                    pids.add(pid)
+    return pids
+
+
+def parent_pid(stat):
+    """ppid from a /proc/<pid>/stat line. comm may contain spaces and ')'."""
+    end = stat.rfind(")")
+    if end < 0:
+        return None
+    fields = stat[end + 2:].split()
+    if len(fields) < 2 or not fields[1].isdigit():
+        return None
+    parent = int(fields[1])
+    return parent if parent > 0 else None
+
+
+def descendant_pids(root):
+    """Live descendants of root, including those that have called setsid."""
+    children = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "surrogateescape")
+        except OSError:
+            continue
+        parent = parent_pid(stat)
+        if parent is not None:
+            children.setdefault(parent, []).append(pid)
+    found = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child > 1 and child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def signal_pids(pids):
+    for pid in pids:
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def terminate_observation(process, prefix):
+    """Kill strace and every traced descendant, including another session.
+
+    The process group created for strace does not contain a descendant that
+    called setsid. That descendant is still in the process tree until its
+    parent dies, and its id is in a trace file or in a clone/fork result.
+    Both passes run so a child forked while its parent is signaled is seen.
+    """
+    for _ in range(2):
+        pids = {process.pid}
+        try:
+            pids.update(descendant_pids(process.pid))
+        except OSError:
+            pass
+        try:
+            paths = trace_paths(prefix)
+        except OSError:
+            paths = []
+        pids.update(traced_pids(paths))
+        pids.update(pids_recorded_in_traces(paths))
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        signal_pids(pids)
+
+
+def drain_output(process, timeout):
+    """Read remaining stdout and stderr, then stop even if a pipe stays open."""
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as expired:
+        stdout = expired.stdout or b""
+        stderr = expired.stderr or b""
+        for stream in (process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+    return stdout or b"", stderr or b""
+
+
 def inspect_trace(paths, threads=False):
     violations, calls, executions = [], {}, 0
+    created = []
     for path in paths:
         pending = None
         for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -104,7 +278,15 @@ def inspect_trace(paths, threads=False):
                 elif returned != "0":
                     reason = "initial execve did not succeed"
             elif name in {"clone", "clone3"}:
-                if not threads or not re.search(r"\bflags=([^,}]*\|)?CLONE_THREAD\b", raw):
+                flags = clone_flags(raw)
+                thread_id = returned_thread_id(returned)
+                if thread_id is not None:
+                    created.append((location, name, thread_id))
+                if flags is None:
+                    reason = "undecoded clone flags"
+                elif "CLONE_UNTRACED" in flags:
+                    reason = "untraced clone"
+                elif not threads or "CLONE_THREAD" not in flags:
                     reason = "process creation or unexpected thread"
             elif name in {"open", "openat"}:
                 flags = args[1 if name == "open" else 2]
@@ -128,6 +310,10 @@ def inspect_trace(paths, threads=False):
             elif name == "prctl":
                 if args[0] not in {"PR_SET_NAME", "PR_GET_NAME"}:
                     reason = "unsupported prctl"
+            elif name == "prlimit64":
+                # A non-NULL new limit changes the process. NULL only queries it.
+                if len(args) < 3 or args[2] != "NULL":
+                    reason = "resource limit change"
             elif name not in READ_ONLY:
                 # Includes network, filesystem mutation, descriptor duplication,
                 # pwrite/sendfile/splice/io_uring, process creation and unknown calls.
@@ -136,6 +322,10 @@ def inspect_trace(paths, threads=False):
                 violations.append(f"{location}: {name}: {reason}")
         if pending is not None:
             violations.append(f"{path.name}: incomplete syscall at end of trace")
+    traced = trace_ids(paths)
+    for location, name, thread_id in created:
+        if thread_id not in traced:
+            violations.append(f"{location}: {name}: missing trace for thread {thread_id}")
     if executions != 1:
         violations.append(f"expected one initial execve, observed {executions}")
     return {"syscalls": calls, "violations": violations}
@@ -167,11 +357,11 @@ def observe(strace, command, prefix, work, timeout, threads=False):
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        os.killpg(process.pid, signal.SIGKILL)
-        stdout, stderr = process.communicate()
+        terminate_observation(process, prefix)
+        stdout, stderr = drain_output(process, timeout)
     prefix.with_suffix(".stdout").write_bytes(stdout)
     prefix.with_suffix(".stderr").write_bytes(stderr)
-    traces = sorted(prefix.parent.glob(prefix.name + ".[0-9]*"))
+    traces = trace_paths(prefix)
     report = inspect_trace(traces, threads)
     report.update(command=command, exit_code=process.returncode, timeout=timed_out,
                   traces=[str(path) for path in traces], work_changed=before != snapshot(work))
@@ -229,8 +419,9 @@ def main():
                             (bool(stdout) if out_parts else not stdout) and
                             (bool(stderr) if err_parts else not stderr))
         results[name] = report
-    if options.e2e_binary:
-        report, stdout, stderr = observe(shutil.which("strace"), [str(options.e2e_binary.resolve(strict=True)), "--test-threads=1"], output / "e2e", work, options.timeout, threads=True)
+    e2e_binary = options.e2e_binary.resolve(strict=True) if options.e2e_binary else None
+    if e2e_binary is not None:
+        report, stdout, stderr = observe(shutil.which("strace"), [str(e2e_binary), "--test-threads=1"], output / "e2e", work, options.timeout, threads=True)
         completed = set(re.findall(r"^test (\w+) \.\.\. ok$", stdout, re.MULTILINE))
         summary = f"test result: ok. {len(EXPECTED_E2E_TESTS)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
         if completed != EXPECTED_E2E_TESTS or summary not in stdout:
@@ -241,9 +432,14 @@ def main():
         report["completed_tests"] = sorted(completed)
         results["e2e"] = report
     passed = all(value["passed"] for value in results.values())
-    metadata = {"passed": passed, "observer": "strace, not a sandbox",
-                "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
-                "results": results}
+    metadata = {
+        "passed": passed,
+        "observer": "strace, not a sandbox",
+        "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+    }
+    if e2e_binary is not None:
+        metadata["e2e_binary_sha256"] = hashlib.sha256(e2e_binary.read_bytes()).hexdigest()
+    metadata["results"] = results
     (output / "summary.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(f"{'PASS' if passed else 'FAIL'}: artifacts at {output}")
     for name, report in results.items():

@@ -54,10 +54,22 @@ Offline composition and effect observation on Linux, after installing the pinned
 ```sh
 cargo test -p openquick --test offline_control_plane --locked --offline
 cargo build --workspace --release --locked --offline
-python3 scripts/verify_offline.py --output-dir /tmp/openquick-offline-evidence
+cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > /tmp/openquick-test-artifacts.jsonl
+e2e_binary=$(python3 - <<'PY'
+import json
+from pathlib import Path
+rows = map(json.loads, Path('/tmp/openquick-test-artifacts.jsonl').read_text().splitlines())
+print(next(row['executable'] for row in rows
+           if row.get('reason') == 'compiler-artifact'
+           and row['target']['name'] == 'offline_control_plane'
+           and row.get('executable')))
+PY
+)
+python3 scripts/verify_offline.py --e2e-binary "$e2e_binary" --output-dir /tmp/openquick-offline-evidence
+python3 scripts/test_verify_offline.py
 ```
 
-See the [verification record](verification.md#offline-composition-and-concurrency-2026-10-25) for tracing the integration-test executable, mutation controls and stress counts. The observer is a test, not a sandbox: it rejects unexpected effects after observing an execution. Its artifacts are outside the repository. No trace result authorizes connecting a real tool.
+The first `cargo test` runs the suite without strace. `--no-run` only discovers the current integration-test executable; the observer then executes that binary, so the eight tests are traced with the CLI. A `clone` or `clone3` is accepted only for `CLONE_THREAD` without `CLONE_UNTRACED`, and only when the returned thread id has its own trace. A timeout signals traced descendants that have left the original process group, and the final pipe drain has the same deadline. `prlimit64` is accepted only when its new-limit pointer is `NULL`. See the [verification record](verification.md#offline-composition-and-concurrency-2026-10-25) for mutation controls and stress counts. The observer is a test, not a sandbox: it rejects unexpected effects after observing an execution. Its artifacts are outside the repository. No trace result authorizes connecting a real tool.
 
 The core requires `&mut self`; concurrency tests serialize trusted callers with a mutex and use barriers/channels, not timing sleeps. The current gateway always returns `IntegrationUnavailable`, including for a retained permit after cancellation. These tests validate that closed boundary and recorded local outcomes; they do not establish live cancellation revalidation, actual remote dispatch safety, or distributed exclusion.
 

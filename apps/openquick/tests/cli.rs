@@ -44,6 +44,31 @@ fn unsupported_arguments_do_not_run_work() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_a_usage_error() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid = OsString::from_vec(vec![0xff]);
+    for args in [
+        vec![invalid.clone()],
+        vec![OsString::from("status"), invalid],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_openquick"))
+            .args(args)
+            .output()
+            .expect("run local CLI");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("unsupported arguments")
+        );
+    }
+}
+
 #[test]
 fn help_lists_supported_commands() {
     let output = run(&["--help"]);

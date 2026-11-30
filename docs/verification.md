@@ -111,7 +111,11 @@ Source SHA256 fingerprints for this verification snapshot:
 - `apps/openquick/tests/offline_control_plane.rs`: `35af542aa28faed1d2d59902967ee943e678666decba0133ebd21b6dfce93871`
 - `scripts/verify_offline.py`: `0a70f77f7fb2d5840150aa7db2d8d5996feed1dbbc2a1871682d265bdb6044f6`
 
-The three runtime-source fingerprints remain identical to the initial reviewed fingerprints above.
+At this 2026-10-25 snapshot, the three runtime-source fingerprints matched the initial reviewed fingerprints above.
+
+### Observer corrections
+
+The 2026-10-25 observer accepted `clone` and `clone3` whenever the flags contained `CLONE_THREAD`, including `CLONE_UNTRACED`, and never matched a successful return value to a trace file. After a timeout it signaled only the original process group and then read stdout and stderr with no deadline, so a descendant in another session could hold a pipe open and hang the run. The script now rejects `CLONE_UNTRACED`, reports every positive `clone` or `clone3` thread id that has no trace file, signals surviving traced descendants, and applies the observation timeout to the final pipe drain. `prlimit64` is accepted only when the new-limit pointer is `NULL`. When `--e2e-binary` is set, `summary.json` records `e2e_binary_sha256`. The acceptance command passes that executable. `apps/openquick/src/main.rs` now uses `args_os`, so a non-UTF-8 argument exits 2 instead of panicking, and no longer matches its initial fingerprint. The syscall counts above are the 2026-10-25 observation, not a restatement of a later run.
 
 ### Mutation controls
 

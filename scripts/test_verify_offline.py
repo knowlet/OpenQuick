@@ -944,7 +944,10 @@ class TerminationTests(unittest.TestCase):
             verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
             proc.wait(timeout=5)
             self.assertFalse(alive(proc.pid))
-            self.assertFalse(alive(child_pid))
+            child_deadline = time.monotonic() + 2
+            while alive(child_pid):
+                self.assertLess(time.monotonic(), child_deadline)
+                select.select([], [], [], 0.01)
             self.assertFalse(self.marked_alive(marker))
         finally:
             if tracer is not None:
@@ -963,13 +966,13 @@ class TerminationTests(unittest.TestCase):
 
     def test_eof_then_wait_timeout_keeps_collected_output(self):
         script = (
-            "import sys, time\n"
+            "import os, sys, time\n"
             "sys.stdout.write('kept-out')\n"
             "sys.stdout.flush()\n"
             "sys.stderr.write('kept-err')\n"
             "sys.stderr.flush()\n"
-            "sys.stdout.close()\n"
-            "sys.stderr.close()\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
             "time.sleep(60)\n"
         )
         proc = subprocess.Popen(
@@ -979,12 +982,22 @@ class TerminationTests(unittest.TestCase):
             start_new_session=True,
         )
         tracer = None
+        real_collect = verify_offline.collect_output
+        collected = {}
+
+        def collect(process, deadline, timeout):
+            stdout, stderr = real_collect(process, deadline, timeout)
+            collected["remaining"] = deadline - time.monotonic()
+            return stdout, stderr
+
         try:
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
-            timed_out, _failure, stdout, stderr = verify_offline.collect_observation(
-                proc, tracer, 1
-            )
+            with mock.patch.object(verify_offline, "collect_output", collect):
+                timed_out, _failure, stdout, stderr = verify_offline.collect_observation(
+                    proc, tracer, 2
+                )
+            self.assertGreater(collected["remaining"], 1)
             self.assertTrue(timed_out)
             self.assertIn(b"kept-out", stdout)
             self.assertIn(b"kept-err", stderr)
@@ -995,6 +1008,72 @@ class TerminationTests(unittest.TestCase):
                 os.close(tracer.fd)
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+    def test_readable_pipes_stop_at_the_deadline(self):
+        script = (
+            "import sys\n"
+            "chunk = b'x' * 65536\n"
+            "while True:\n"
+            "    sys.stdout.buffer.write(chunk)\n"
+            "    sys.stdout.buffer.flush()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        tracer = None
+
+        def interrupt(_signum, _frame):
+            raise TimeoutError("a readable pipe outran the deadline")
+
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        signal.alarm(5)
+        try:
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            started = time.monotonic()
+            timed_out, _failure, stdout, _stderr = verify_offline.collect_observation(
+                proc, tracer, 0.3
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+            if tracer is not None:
+                os.close(tracer.fd)
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+        self.assertTrue(timed_out)
+        self.assertLess(elapsed, 2)
+        self.assertTrue(stdout)
+
+    def test_denied_group_signal_is_a_cleanup_failure(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
+            start_new_session=True,
+        )
+        tracer = None
+
+        def deny_killpg(_pid, _sig):
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        try:
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            with mock.patch.object(os, "killpg", deny_killpg):
+                failure = verify_offline.terminate_observation(proc, tracer, time.monotonic() + 2)
+            self.assertEqual(failure, "could not signal the tracer process group: Operation not permitted")
+            proc.wait(timeout=2)
+            self.assertFalse(alive(proc.pid))
+        finally:
+            if tracer is not None:
+                os.close(tracer.fd)
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
 
     def test_privilege_drop_drains_a_pipe_larger_than_the_buffer(self):

@@ -3,11 +3,13 @@
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import stat
@@ -15,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -209,27 +212,36 @@ def read_then_reap(read_fd, pid):
     return b"".join(chunks), status
 
 
-def ancestors_allow_traverse(path, uid, gid):
-    """True when uid can search every existing ancestor of path.
+def can_traverse(info, uid, gid):
+    """True when uid may search this directory.
 
-    The fixture directory itself is chowned for the dropped uid. An ancestor
-    such as /root with mode 0700 is not, and the dropped uid never reaches
-    the fixture.
+    Linux applies only the matching class. Owner without execute is denied
+    even when the other class has execute. The same is true for the group
+    class when the caller is not the owner.
+    """
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == uid:
+        return bool(mode & stat.S_IXUSR)
+    if info.st_gid == gid:
+        return bool(mode & stat.S_IXGRP)
+    return bool(mode & stat.S_IXOTH)
+
+
+def ancestors_allow_traverse(path, uid, gid):
+    """True when uid can search path and every existing ancestor.
+
+    The fixture directory itself is chowned for the dropped uid. The
+    directory that will hold that fixture, and an ancestor such as /root
+    with mode 0700, are not. The dropped uid never reaches the fixture.
     """
     current = Path(path).resolve()
-    for ancestor in current.parents:
+    for ancestor in (current, *current.parents):
         try:
             info = ancestor.stat()
         except OSError:
             return False
-        mode = stat.S_IMODE(info.st_mode)
-        if info.st_uid == uid and mode & stat.S_IXUSR:
-            continue
-        if info.st_gid == gid and mode & stat.S_IXGRP:
-            continue
-        if mode & stat.S_IXOTH:
-            continue
-        return False
+        if not can_traverse(info, uid, gid):
+            return False
     return True
 
 
@@ -549,7 +561,7 @@ class TerminationTests(unittest.TestCase):
                 with mock.patch.object(os, "kill", reject_kill), \
                         mock.patch.object(os, "killpg", reject_killpg), \
                         mock.patch.object(verify_offline, "read_trace", reject_read):
-                    verify_offline.terminate_observation(observed, pin)
+                    verify_offline.terminate_observation(observed, pin, time.monotonic() + 5)
             # Delivery of the pidfd signal is asynchronous. Wait for that task,
             # not for an unrelated process whose PID only appeared in a trace.
             observed.wait(timeout=2)
@@ -605,9 +617,9 @@ class TerminationTests(unittest.TestCase):
         real_terminate = verify_offline.terminate_observation
         real_inspect = verify_offline.inspect_trace
 
-        def terminate(process, tracer):
+        def terminate(process, tracer, deadline):
             events.append("terminate")
-            real_terminate(process, tracer)
+            real_terminate(process, tracer, deadline)
 
         def inspect(paths, threads=False):
             events.append("inspect")
@@ -655,12 +667,24 @@ class TerminationTests(unittest.TestCase):
         def popen(*args, **kwargs):
             proc = real_popen(*args, **kwargs)
             procs.append(proc)
-
-            def communicate(timeout=None):
-                raise KeyboardInterrupt
-
-            proc.communicate = communicate
             return proc
+
+        def send_interrupt():
+            needle = marker.encode()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        command = Path(f"/proc/{entry}/cmdline").read_bytes()
+                    except OSError:
+                        continue
+                    if needle in command:
+                        os.kill(os.getpid(), signal.SIGINT)
+                        return
+                select.select([], [], [], 0.02)
+            os.kill(os.getpid(), signal.SIGINT)
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -672,6 +696,8 @@ class TerminationTests(unittest.TestCase):
 
             previous = signal.signal(signal.SIGALRM, interrupt)
             signal.alarm(15)
+            sender = threading.Thread(target=send_interrupt)
+            sender.start()
             try:
                 with mock.patch.object(verify_offline.subprocess, "Popen", popen):
                     started = time.monotonic()
@@ -693,7 +719,119 @@ class TerminationTests(unittest.TestCase):
             finally:
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, previous)
+                sender.join(timeout=2)
                 self.kill_marked(marker)
+
+    def test_denied_sigstop_does_not_block_before_sigkill(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
+            start_new_session=True,
+        )
+        tracer = None
+        real_send = signal.pidfd_send_signal
+
+        def send(pidfd, sig, siginfo=None, flags=0):
+            if sig == signal.SIGSTOP:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_send(pidfd, sig, siginfo, flags)
+
+        def interrupt(_signum, _frame):
+            raise TimeoutError("cleanup blocked after a denied SIGSTOP")
+
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        signal.alarm(5)
+        try:
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            started = time.monotonic()
+            with mock.patch.object(signal, "pidfd_send_signal", send):
+                verify_offline.terminate_observation(proc, tracer, time.monotonic() + 2)
+            self.assertLess(time.monotonic() - started, 3)
+            proc.wait(timeout=2)
+            self.assertFalse(alive(proc.pid))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+            if tracer is not None:
+                os.close(tracer.fd)
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+    def test_interrupt_scans_the_group_before_reaping_an_exited_tracer(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import os, time\nif os.fork() == 0:\n time.sleep(60)\nos._exit(0)\n"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        tracer = None
+        child = None
+        try:
+            deadline = time.monotonic() + 5
+            while verify_offline.task_state(proc.pid) not in {"Z", "X"}:
+                self.assertLess(time.monotonic(), deadline)
+                select.select([], [], [], 0.01)
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == proc.pid or not alive(pid):
+                    continue
+                try:
+                    stat_text = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "surrogateescape")
+                except OSError:
+                    continue
+                if verify_offline.process_group(stat_text) == proc.pid:
+                    child = pid
+                    break
+            self.assertIsNotNone(child)
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+
+            def send_interrupt():
+                select.select([], [], [], 0.05)
+                os.kill(os.getpid(), signal.SIGINT)
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("interrupt during collection hung")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(10)
+            sender = threading.Thread(target=send_interrupt)
+            sender.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    verify_offline.collect_observation(proc, tracer, 30)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+                sender.join(timeout=2)
+            self.assertFalse(alive(proc.pid))
+            self.assertFalse(alive(child))
+            self.assertIsNotNone(proc.returncode)
+        finally:
+            if tracer is not None:
+                os.close(tracer.fd)
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            if child is not None and alive(child):
+                os.kill(child, signal.SIGKILL)
+            if child is not None:
+                try:
+                    os.waitpid(child, 0)
+                except ChildProcessError:
+                    pass
+
+    def test_owner_without_execute_is_not_saved_by_the_other_bit(self):
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            os.chmod(path, 0o001)
+            self.assertFalse(ancestors_allow_traverse(path, uid, os.getegid()))
+            os.chmod(path, 0o111)
+            self.assertTrue(ancestors_allow_traverse(path, uid, os.getegid()))
 
     def test_group_pidfd_reaps_a_child_the_tree_walk_missed(self):
         marker = f"openquick-observer-group-{os.getpid()}-{time.time_ns()}"
@@ -729,7 +867,7 @@ class TerminationTests(unittest.TestCase):
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
             with mock.patch.object(verify_offline, "descendant_pidfds", return_value=[]):
-                verify_offline.terminate_observation(proc, tracer)
+                verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
             proc.wait(timeout=5)
             self.assertFalse(alive(proc.pid))
             self.assertFalse(alive(child_pid))
@@ -766,7 +904,7 @@ class TerminationTests(unittest.TestCase):
             tracer = verify_offline.pin_task(proc.pid)
             self.assertIsNotNone(tracer)
             with mock.patch.object(verify_offline, "group_member_pidfds", record):
-                verify_offline.terminate_observation(proc, tracer)
+                verify_offline.terminate_observation(proc, tracer, time.monotonic() + 5)
             proc.wait(timeout=5)
         finally:
             if tracer is not None:
@@ -782,8 +920,10 @@ class TerminationTests(unittest.TestCase):
         self.assertFalse(alive(proc.pid))
 
     def test_privilege_drop_drains_a_pipe_larger_than_the_buffer(self):
-        payload = b"x" * (256 * 1024)
         read_fd, write_fd = os.pipe()
+        capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+        self.assertGreater(capacity, 0)
+        payload = b"x" * (capacity + 1)
         pid = os.fork()
         if pid == 0:
             try:
@@ -1432,7 +1572,10 @@ class AcceptanceCommandTests(unittest.TestCase):
         self.assertIn("evidence=$(mktemp -d)\n", block)
         self.assertIn('--output-dir "$evidence"\n', block)
         self.assertIn('--binary "$cli_binary"', block)
-        self.assertIn("openquick-build-artifacts.jsonl", block)
+        self.assertIn('"$artifacts/openquick-build-artifacts.jsonl"', block)
+        self.assertIn('"$artifacts/openquick-test-artifacts.jsonl"', block)
+        self.assertNotIn("> /tmp/openquick-build-artifacts.jsonl", block)
+        self.assertNotIn("> /tmp/openquick-test-artifacts.jsonl", block)
         self.assertLess(block.index("cli_binary=$"), block.index("verify_offline.py"))
         self.assertLess(block.index("set -e\n"), block.index("verify_offline.py"))
         self.assertLess(block.index("mktemp -d"), block.index("verify_offline.py"))

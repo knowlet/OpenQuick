@@ -2,6 +2,7 @@
 """Fail-closed checks for the offline syscall observer."""
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -453,6 +455,134 @@ class TerminationTests(unittest.TestCase):
                 signal.signal(signal.SIGALRM, previous)
                 self.kill_marked(marker)
 
+    def test_keyboard_interrupt_during_pin_reaps_the_tracer(self):
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "strace is required")
+        marker = f"openquick-observer-pin-{os.getpid()}-{time.time_ns()}"
+        procs = []
+        real_popen = verify_offline.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        def pin(_pid):
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("pin cleanup hung")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(15)
+            try:
+                with mock.patch.object(verify_offline.subprocess, "Popen", popen), \
+                        mock.patch.object(verify_offline, "pin_task", pin):
+                    started = time.monotonic()
+                    with self.assertRaises(KeyboardInterrupt):
+                        verify_offline.observe(
+                            strace,
+                            [sys.executable, "-c", f"import time\ntime.sleep(60)\n# {marker}"],
+                            root / "case",
+                            work,
+                            30,
+                        )
+                    elapsed = time.monotonic() - started
+                self.assertEqual(len(procs), 1)
+                proc = procs[0]
+                self.assertIsNotNone(proc.returncode)
+                self.assertFalse(alive(proc.pid))
+                self.assertFalse(self.marked_alive(marker))
+                self.assertLess(elapsed, 10)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+                self.kill_marked(marker)
+
+    def test_failed_identity_reread_drops_the_pidfd(self):
+        proc = subprocess.Popen(["/bin/sleep", "60"])
+        try:
+            identity = verify_offline.task_identity(proc.pid)
+            self.assertIsNotNone(identity)
+            before = set(os.listdir("/proc/self/fd"))
+            with mock.patch.object(verify_offline, "task_identity", return_value=None):
+                pinned = verify_offline.open_verified_pidfd(proc.pid, identity[0])
+            after = set(os.listdir("/proc/self/fd"))
+            self.assertIsNone(pinned)
+            self.assertEqual(before, after)
+            self.assertTrue(alive(proc.pid))
+        finally:
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+
+    def test_task_identity_turns_emfile_into_none(self):
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            self.assertIsNone(verify_offline.task_identity(os.getpid()))
+
+    def test_timeout_kills_reparented_worker(self):
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "strace is required")
+        marker = f"openquick-observer-reparent-{os.getpid()}-{time.time_ns()}"
+        script = """
+import os
+import sys
+import time
+work = sys.argv[1]
+if os.fork() == 0:
+    parent_path = os.path.join(work, "parent")
+    deadline = time.time() + 5
+    while time.time() < deadline and not os.path.exists(parent_path):
+        time.sleep(0.01)
+    parent = int(open(parent_path, encoding="ascii").read())
+    while time.time() < deadline and os.getppid() == parent:
+        time.sleep(0.01)
+    with open(os.path.join(work, "proof"), "w", encoding="ascii") as handle:
+        handle.write("%d %d %d\\n" % (os.getpid(), parent, os.getppid()))
+    time.sleep(120)
+    os._exit(0)
+with open(os.path.join(work, "parent"), "w", encoding="ascii") as handle:
+    handle.write(str(os.getpid()))
+os._exit(0)
+""".lstrip()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("reparented worker survived the timeout")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(20)
+            try:
+                started = time.monotonic()
+                report, _, _ = verify_offline.observe(
+                    strace,
+                    [sys.executable, "-c", script, str(work), marker],
+                    root / "reparent",
+                    work,
+                    4,
+                )
+                elapsed = time.monotonic() - started
+                worker, parent, ppid = (int(part) for part in (work / "proof").read_text(encoding="ascii").split())
+                worker_alive = alive(worker)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+                self.kill_marked(marker)
+        self.assertEqual(ppid, 1)
+        self.assertNotEqual(parent, ppid)
+        self.assertFalse(worker_alive)
+        self.assertTrue(report["timeout"])
+        self.assertIn("execution timed out", report["violations"])
+        self.assertLess(elapsed, 15)
+
     def test_timeout_kills_setsid_descendant_and_returns(self):
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")
@@ -602,14 +732,85 @@ class ReportTests(unittest.TestCase):
             staged_e2e = Path(summary["results"]["e2e"]["command"][0])
             self.assertNotEqual(staged_cli.resolve(), cli.resolve())
             self.assertNotEqual(staged_e2e.resolve(), e2e.resolve())
+            self.assertFalse(verify_offline.within(staged_cli, output))
+            self.assertFalse(verify_offline.within(staged_e2e, output))
+            self.assertNotIn("noexec", verify_offline.mount_options(staged_cli.parent))
             self.assertEqual(hashlib.sha256(staged_cli.read_bytes()).hexdigest(), cli_hash)
             self.assertEqual(hashlib.sha256(staged_e2e.read_bytes()).hexdigest(), e2e_hash)
             self.assertNotEqual(hashlib.sha256(cli.read_bytes()).hexdigest(), cli_hash)
             for name in ("status", "demo", "gateway", "unknown", "extra-argument"):
                 self.assertEqual(summary["results"][name]["command"][0], str(staged_cli))
+                self.assertEqual(summary["results"][name]["exit_code"], 0)
+            self.assertEqual(summary["results"]["e2e"]["exit_code"], 1)
             self.assertTrue(summary["results"]["negative-control"]["passed"], printed)
             self.assertTrue(summary["results"]["process-control"]["passed"], printed)
             self.assertNotEqual(code, 0)
+
+    def test_stage_rejects_cleared_execute_bits_and_keeps_source_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blocked = root / "blocked"
+            shutil.copy("/bin/true", blocked)
+            blocked.chmod(0o644)
+            with self.assertRaises(OSError) as caught:
+                verify_offline.stage_executable(blocked, root / "staged-blocked")
+            self.assertIn("not executable", str(caught.exception))
+            self.assertFalse((root / "staged-blocked").exists())
+            source = root / "owned"
+            shutil.copy("/bin/true", source)
+            source.chmod(0o700)
+            destination, digest = verify_offline.stage_executable(source, root / "staged-owned")
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
+            self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+            self.assertTrue(os.access(destination, os.X_OK))
+
+    def test_stage_rejects_a_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o644)
+            started = time.monotonic()
+
+            def interrupt(_signum, _frame):
+                raise TimeoutError("staging a FIFO blocked")
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            signal.alarm(3)
+            try:
+                with self.assertRaises(OSError) as caught:
+                    verify_offline.stage_executable(fifo, root / "staged-fifo")
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertIn("not a regular file", str(caught.exception))
+            self.assertFalse((root / "staged-fifo").exists())
+
+    def test_mount_options_see_noexec(self):
+        self.assertIn("noexec", verify_offline.mount_options("/dev/pts"))
+        self.assertNotIn("noexec", verify_offline.mount_options("/"))
+
+    def test_staging_directory_skips_noexec_and_reports_when_none_remain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+
+            def options(path):
+                resolved = Path(path).resolve()
+                if verify_offline.within(resolved, evidence):
+                    return {"rw", "noexec"}
+                return {"rw"}
+
+            with mock.patch.object(verify_offline, "mount_options", options):
+                staged = verify_offline.staging_directory(evidence)
+            try:
+                self.assertFalse(verify_offline.within(staged, evidence))
+            finally:
+                os.rmdir(staged)
+        with mock.patch.object(verify_offline, "mount_options", return_value={"rw", "noexec"}):
+            with self.assertRaises(OSError) as caught:
+                verify_offline.staging_directory(Path("/tmp"))
+        self.assertIn("executable filesystem", str(caught.exception))
+        self.assertIn("noexec", str(caught.exception))
 
     def test_summary_omits_e2e_hash_without_the_flag(self):
         with tempfile.TemporaryDirectory() as directory:

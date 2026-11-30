@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,60 @@ def write_traces(directory, files):
         path.write_text(text)
         paths.append(path)
     return sorted(paths)
+
+
+@contextlib.contextmanager
+def executable_directory(evidence):
+    """A directory on an executable mount, outside evidence.
+
+    Production staging uses the same choice. Evidence stays where the caller
+    put it, including on a noexec temporary directory.
+    """
+    path = verify_offline.staging_directory(evidence)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+def mode_bits_allow_execute(info):
+    """Owner/group/other execute bits, ignoring ACLs. Used to build fixtures."""
+    mode = stat.S_IMODE(info.st_mode)
+    if os.geteuid() == 0:
+        return bool(mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+    if info.st_uid == os.geteuid():
+        return bool(mode & stat.S_IXUSR)
+    groups = set(os.getgroups())
+    groups.add(os.getegid())
+    if info.st_gid in groups:
+        return bool(mode & stat.S_IXGRP)
+    return bool(mode & stat.S_IXOTH)
+
+
+def grant_named_user_execute(path):
+    """Root-owned file whose only execute grant for this user is a POSIX ACL."""
+    subprocess.run(["sudo", "-n", "chown", "root:root", str(path)], check=True)
+    subprocess.run(["sudo", "-n", "chmod", "0640", str(path)], check=True)
+    uid = os.getuid()
+    undefined = 0xFFFFFFFF
+    entries = (
+        (0x01, 6, undefined),  # owner rw-
+        (0x02, 5, uid),        # this user r-x
+        (0x04, 4, undefined),  # owning group r--
+        (0x10, 5, undefined),  # mask r-x
+        (0x20, 0, undefined),  # other ---
+    )
+    blob = struct.pack("<I", 2)
+    blob += b"".join(struct.pack("<HHI", tag, perm, ident) for tag, perm, ident in entries)
+    subprocess.run(
+        [
+            "sudo", "-n", "python3", "-c",
+            "import os, sys; os.setxattr(sys.argv[1], 'system.posix_acl_access', sys.stdin.buffer.read())",
+            str(path),
+        ],
+        input=blob,
+        check=True,
+    )
 
 
 def alive(pid):
@@ -529,25 +584,49 @@ class TerminationTests(unittest.TestCase):
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")
         marker = f"openquick-observer-reparent-{os.getpid()}-{time.time_ns()}"
+        # The child inherits `parent` from the fork, so it does not read a PID
+        # file the parent might not have flushed. It waits for the pipe byte,
+        # then for the parent to exit, and records whichever reaper adopted
+        # it. That reaper is PID 1 only when no ancestor is a child subreaper.
         script = """
 import os
+import select
 import sys
-import time
 work = sys.argv[1]
+read_fd, write_fd = os.pipe()
+parent = os.getpid()
 if os.fork() == 0:
-    parent_path = os.path.join(work, "parent")
-    deadline = time.time() + 5
-    while time.time() < deadline and not os.path.exists(parent_path):
-        time.sleep(0.01)
-    parent = int(open(parent_path, encoding="ascii").read())
-    while time.time() < deadline and os.getppid() == parent:
-        time.sleep(0.01)
-    with open(os.path.join(work, "proof"), "w", encoding="ascii") as handle:
-        handle.write("%d %d %d\\n" % (os.getpid(), parent, os.getppid()))
-    time.sleep(120)
+    os.close(write_fd)
+    token = os.read(read_fd, 1)
+    os.close(read_fd)
+    if token != b"x":
+        os._exit(2)
+    try:
+        parent_fd = os.pidfd_open(parent)
+    except OSError:
+        parent_fd = -1
+    if parent_fd >= 0:
+        poller = select.poll()
+        poller.register(parent_fd, select.POLLIN)
+        poller.poll(5000)
+        os.close(parent_fd)
+    deadline = 0
+    while os.getppid() == parent and deadline < 50:
+        select.poll().poll(10)
+        deadline += 1
+    proof = os.open(
+        os.path.join(work, "proof"),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
+        0o644,
+    )
+    os.write(proof, ("%d %d %d\\n" % (os.getpid(), parent, os.getppid())).encode("ascii"))
+    os.fsync(proof)
+    os.close(proof)
+    select.poll().poll(120000)
     os._exit(0)
-with open(os.path.join(work, "parent"), "w", encoding="ascii") as handle:
-    handle.write(str(os.getpid()))
+os.close(read_fd)
+os.write(write_fd, b"x")
+os.close(write_fd)
 os._exit(0)
 """.lstrip()
         with tempfile.TemporaryDirectory() as directory:
@@ -576,8 +655,8 @@ os._exit(0)
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, previous)
                 self.kill_marked(marker)
-        self.assertEqual(ppid, 1)
-        self.assertNotEqual(parent, ppid)
+        self.assertNotEqual(parent, ppid, "worker parent did not change")
+        self.assertGreater(ppid, 0)
         self.assertFalse(worker_alive)
         self.assertTrue(report["timeout"])
         self.assertIn("execution timed out", report["violations"])
@@ -700,69 +779,163 @@ class ReportTests(unittest.TestCase):
     def test_summary_hashes_staged_copies_of_distinct_binaries(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cli = root / "cli-src"
-            e2e = root / "e2e-src"
-            shutil.copy("/bin/true", cli)
-            shutil.copy("/bin/false", e2e)
-            cli.chmod(0o755)
-            e2e.chmod(0o755)
-            cli_hash = hashlib.sha256(cli.read_bytes()).hexdigest()
-            e2e_hash = hashlib.sha256(e2e.read_bytes()).hexdigest()
-            self.assertNotEqual(cli_hash, e2e_hash)
             output = root / "out"
             output.mkdir()
-            replaced = {"done": False}
-            real_observe = verify_offline.observe
+            # Evidence stays on the default temporary directory, which is the
+            # noexec mount this staging exists for. The fixtures themselves
+            # are placed by the same executable-mount choice as production.
+            with executable_directory(output) as binaries:
+                self._summary_hashes_staged_copies(output, binaries)
 
-            def observe(*args, **kwargs):
-                if not replaced["done"]:
-                    cli.write_bytes(e2e.read_bytes())
-                    replaced["done"] = True
-                return real_observe(*args, **kwargs)
+    def _summary_hashes_staged_copies(self, output, binaries):
+        cli = binaries / "cli-src"
+        e2e = binaries / "e2e-src"
+        shutil.copy("/bin/true", cli)
+        shutil.copy("/bin/false", e2e)
+        cli.chmod(0o755)
+        e2e.chmod(0o755)
+        self.assertFalse(verify_offline.within(cli, output))
+        self.assertFalse(verify_offline.within(e2e, output))
+        self.assertNotIn("noexec", verify_offline.mount_options(cli))
+        self.assertNotIn("noexec", verify_offline.mount_options(e2e))
+        cli_hash = hashlib.sha256(cli.read_bytes()).hexdigest()
+        e2e_hash = hashlib.sha256(e2e.read_bytes()).hexdigest()
+        self.assertNotEqual(cli_hash, e2e_hash)
+        replaced = {"done": False}
+        real_observe = verify_offline.observe
 
-            with mock.patch.object(verify_offline, "observe", observe):
-                code, summary, printed = self.run_observer(
-                    output, cli, ["--e2e-binary", str(e2e)],
-                )
-            self.assertTrue(replaced["done"])
-            self.assertEqual(summary["binary_sha256"], cli_hash, printed)
-            self.assertEqual(summary["e2e_binary_sha256"], e2e_hash, printed)
-            self.assertNotEqual(summary["binary_sha256"], summary["e2e_binary_sha256"])
-            staged_cli = Path(summary["results"]["status"]["command"][0])
-            staged_e2e = Path(summary["results"]["e2e"]["command"][0])
-            self.assertNotEqual(staged_cli.resolve(), cli.resolve())
-            self.assertNotEqual(staged_e2e.resolve(), e2e.resolve())
-            self.assertFalse(verify_offline.within(staged_cli, output))
-            self.assertFalse(verify_offline.within(staged_e2e, output))
-            self.assertNotIn("noexec", verify_offline.mount_options(staged_cli.parent))
-            self.assertEqual(hashlib.sha256(staged_cli.read_bytes()).hexdigest(), cli_hash)
-            self.assertEqual(hashlib.sha256(staged_e2e.read_bytes()).hexdigest(), e2e_hash)
-            self.assertNotEqual(hashlib.sha256(cli.read_bytes()).hexdigest(), cli_hash)
-            for name in ("status", "demo", "gateway", "unknown", "extra-argument"):
-                self.assertEqual(summary["results"][name]["command"][0], str(staged_cli))
-                self.assertEqual(summary["results"][name]["exit_code"], 0)
-            self.assertEqual(summary["results"]["e2e"]["exit_code"], 1)
-            self.assertTrue(summary["results"]["negative-control"]["passed"], printed)
-            self.assertTrue(summary["results"]["process-control"]["passed"], printed)
-            self.assertNotEqual(code, 0)
+        def observe(*args, **kwargs):
+            if not replaced["done"]:
+                cli.write_bytes(e2e.read_bytes())
+                replaced["done"] = True
+            return real_observe(*args, **kwargs)
+
+        with mock.patch.object(verify_offline, "observe", observe):
+            code, summary, printed = self.run_observer(
+                output, cli, ["--e2e-binary", str(e2e)],
+            )
+        self.assertTrue(replaced["done"])
+        self.assertEqual(summary["binary_sha256"], cli_hash, printed)
+        self.assertEqual(summary["e2e_binary_sha256"], e2e_hash, printed)
+        self.assertNotEqual(summary["binary_sha256"], summary["e2e_binary_sha256"])
+        staged_cli = Path(summary["results"]["status"]["command"][0])
+        staged_e2e = Path(summary["results"]["e2e"]["command"][0])
+        self.assertNotEqual(staged_cli.resolve(), cli.resolve())
+        self.assertNotEqual(staged_e2e.resolve(), e2e.resolve())
+        self.assertFalse(verify_offline.within(staged_cli, output))
+        self.assertFalse(verify_offline.within(staged_e2e, output))
+        self.assertNotIn("noexec", verify_offline.mount_options(staged_cli.parent))
+        self.assertEqual(hashlib.sha256(staged_cli.read_bytes()).hexdigest(), cli_hash)
+        self.assertEqual(hashlib.sha256(staged_e2e.read_bytes()).hexdigest(), e2e_hash)
+        self.assertNotEqual(hashlib.sha256(cli.read_bytes()).hexdigest(), cli_hash)
+        for name in ("status", "demo", "gateway", "unknown", "extra-argument"):
+            self.assertEqual(summary["results"][name]["command"][0], str(staged_cli))
+            self.assertEqual(summary["results"][name]["exit_code"], 0)
+        self.assertEqual(summary["results"]["e2e"]["exit_code"], 1)
+        self.assertTrue(summary["results"]["negative-control"]["passed"], printed)
+        self.assertTrue(summary["results"]["process-control"]["passed"], printed)
+        self.assertNotEqual(code, 0)
 
     def test_stage_rejects_cleared_execute_bits_and_keeps_source_mode(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            blocked = root / "blocked"
-            shutil.copy("/bin/true", blocked)
-            blocked.chmod(0o644)
-            with self.assertRaises(OSError) as caught:
-                verify_offline.stage_executable(blocked, root / "staged-blocked")
-            self.assertIn("not executable", str(caught.exception))
-            self.assertFalse((root / "staged-blocked").exists())
-            source = root / "owned"
-            shutil.copy("/bin/true", source)
-            source.chmod(0o700)
-            destination, digest = verify_offline.stage_executable(source, root / "staged-owned")
-            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
-            self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
-            self.assertTrue(os.access(destination, os.X_OK))
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                self.assertFalse(verify_offline.within(root, evidence))
+                self.assertNotIn("noexec", verify_offline.mount_options(root))
+                blocked = root / "blocked"
+                shutil.copy("/bin/true", blocked)
+                blocked.chmod(0o644)
+                with self.assertRaises(OSError) as caught:
+                    verify_offline.stage_executable(blocked, root / "staged-blocked")
+                self.assertIn("not executable", str(caught.exception))
+                self.assertFalse((root / "staged-blocked").exists())
+                source = root / "owned"
+                shutil.copy("/bin/true", source)
+                source.chmod(0o700)
+                destination, digest = verify_offline.stage_executable(source, root / "staged-owned")
+                self.assertFalse(verify_offline.within(destination, evidence))
+                self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
+                self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertTrue(os.access(destination, os.X_OK, effective_ids=True))
+                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+    def test_stage_grants_owner_execute_for_a_foreign_0655_source(self):
+        self.assertNotEqual(os.geteuid(), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                source = root / "foreign"
+                shutil.copy("/bin/true", source)
+                subprocess.run(["sudo", "-n", "chown", "root:root", str(source)], check=True)
+                subprocess.run(["sudo", "-n", "chmod", "0655", str(source)], check=True)
+                info = source.stat()
+                self.assertNotEqual(info.st_uid, os.geteuid())
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o655)
+                self.assertTrue(mode_bits_allow_execute(info))
+                self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
+                destination, digest = verify_offline.stage_executable(source, root / "staged-foreign")
+                staged_mode = stat.S_IMODE(destination.stat().st_mode)
+                self.assertEqual(staged_mode, 0o755)
+                self.assertEqual(destination.stat().st_uid, os.geteuid())
+                self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+    def test_stage_accepts_execute_granted_only_by_a_named_user_acl(self):
+        self.assertNotEqual(os.geteuid(), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                source = root / "acl-source"
+                shutil.copy("/bin/true", source)
+                grant_named_user_execute(source)
+                info = source.stat()
+                self.assertNotEqual(info.st_uid, os.geteuid())
+                self.assertNotIn(info.st_gid, set(os.getgroups()) | {os.getegid()})
+                self.assertFalse(mode_bits_allow_execute(info))
+                self.assertEqual(stat.S_IMODE(info.st_mode) & stat.S_IXOTH, 0)
+                self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
+                destination, digest = verify_offline.stage_executable(source, root / "staged-acl")
+                self.assertEqual(
+                    stat.S_IMODE(destination.stat().st_mode) & 0o777,
+                    (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IXUSR,
+                )
+                self.assertTrue(stat.S_IMODE(destination.stat().st_mode) & stat.S_IXUSR)
+                self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+    def test_stage_checks_the_opened_inode_not_a_replaced_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                source = root / "stable"
+                shutil.copy("/bin/true", source)
+                source.chmod(0o755)
+                original = source.read_bytes()
+                swapped = {"done": False}
+                real_access = verify_offline.os.access
+
+                def access(path, mode, **kwargs):
+                    text = os.fsdecode(path)
+                    if not text.startswith("/proc/self/fd/"):
+                        raise AssertionError(f"execute check resolved a path: {text}")
+                    if mode != os.X_OK or not kwargs.get("effective_ids"):
+                        raise AssertionError("execute check did not ask for effective execute")
+                    if not swapped["done"]:
+                        swapped["done"] = True
+                        decoy = root / "decoy"
+                        decoy.write_bytes(b"replaced-after-open")
+                        decoy.chmod(0o644)
+                        os.rename(decoy, source)
+                    return real_access(path, mode, **kwargs)
+
+                with mock.patch.object(verify_offline.os, "access", access):
+                    destination, digest = verify_offline.stage_executable(source, root / "staged-stable")
+                self.assertTrue(swapped["done"])
+                self.assertEqual(source.read_bytes(), b"replaced-after-open")
+                self.assertNotEqual(original, source.read_bytes())
+                self.assertEqual(digest, hashlib.sha256(original).hexdigest())
+                self.assertEqual(destination.read_bytes(), original)
+                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
 
     def test_stage_rejects_a_fifo_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:

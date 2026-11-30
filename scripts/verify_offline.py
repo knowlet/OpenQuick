@@ -11,7 +11,9 @@ tracer is killed. Timeout and interrupt signal the tracer and its live
 descendants through pidfds kept only after a second start-time read matches;
 PID numbers recovered from trace files are not signaled. Executables are
 staged outside the evidence directory on a filesystem that allows execution.
-Artifacts are retained.
+The kernel decides execute access on the opened inode. The private copy keeps
+the source permission bits and grants its owner execute, because the caller
+owns the copy. Artifacts are retained.
 """
 
 import atexit
@@ -452,22 +454,20 @@ def snapshot(root):
     return result
 
 
-def inode_allows_execute(info):
-    """Whether this process may execute the opened inode.
+def opened_inode_executable(fd):
+    """Whether this process may execute the inode already open on fd.
 
-    The check uses the owner, group and other bits the same way execve does.
-    Root may execute when any execute bit is set.
+    faccessat(AT_EACCESS) on /proc/self/fd/<fd> follows the kernel's magic
+    link to that inode. A directory entry replaced after open() is not the
+    file that is checked or copied. The kernel applies mode bits, POSIX ACLs
+    and a noexec mount; a hand-written owner/group/other test does not.
     """
-    mode = stat.S_IMODE(info.st_mode)
-    if os.geteuid() == 0:
-        return bool(mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-    if info.st_uid == os.geteuid():
-        return bool(mode & stat.S_IXUSR)
-    groups = set(os.getgroups())
-    groups.add(os.getegid())
-    if info.st_gid in groups:
-        return bool(mode & stat.S_IXGRP)
-    return bool(mode & stat.S_IXOTH)
+    try:
+        return os.access(f"/proc/self/fd/{fd}", os.X_OK, effective_ids=True)
+    except OSError as error:
+        raise OSError(
+            f"cannot check execute access for an opened file: {error.strerror}"
+        ) from error
 
 
 def unescape_mount(text):
@@ -575,10 +575,15 @@ def staging_directory(evidence):
 def stage_executable(source, destination):
     """Copy source once. Return the copy and the SHA-256 of the bytes copied.
 
-    The source must be a regular file the caller can execute. The copy keeps
-    that file's permission bits, so a mode such as 0644 is not rewritten to
-    0755. Observations execute and report this copy. A later replacement of
-    source, such as a Cargo rebuild, does not change either value.
+    The source must be a regular file this process can execute. That decision
+    comes from the kernel for the opened inode, so a named POSIX ACL counts
+    and a path replaced after open() does not. The caller owns the private
+    copy, so the owner bits apply to later execve calls. Owner execute is
+    set even when the source was executable only through group, other, or an
+    ACL; the other permission bits are kept. A mode such as 0644 is rejected
+    before a copy is created. Observations execute and report this copy. A
+    later replacement of source, such as a Cargo rebuild, does not change
+    either value.
     """
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
@@ -587,12 +592,14 @@ def stage_executable(source, destination):
         info = os.fstat(src)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"{source} is not a regular file")
-        if not inode_allows_execute(info) or not os.access(source, os.X_OK):
+        if not opened_inode_executable(src):
             raise OSError(f"{source} is not executable")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if "noexec" in mount_options(destination.parent):
             raise OSError(f"{destination.parent} is on a noexec filesystem")
-        mode = stat.S_IMODE(info.st_mode) & 0o777
+        # The copy is owned by the caller. Group or other execute on the
+        # source does not let the owner execute the copy, so grant that bit.
+        mode = (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IXUSR
         dst = os.open(
             destination,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,

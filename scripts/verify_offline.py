@@ -7,17 +7,14 @@ when thread mode is on, the flags include CLONE_THREAD, CLONE_UNTRACED is
 absent, the returned thread id has its own trace, and that trace ends with
 strace's terminal record. prlimit64 is a read only when its new-limit pointer
 is NULL. strace runs with --kill-on-exit, so a reparented tracee dies when the
-tracer is killed. Timeout and interrupt kill the pinned tracer and wait on
-its pidfd until it has exited, without reaping it, before scanning the
-process group. A scan while strace is still runnable can miss the startup
-child strace forks before it attaches, and --kill-on-exit does not cover
-that child. Survivors still in the tracer's process group are signaled
-through pidfds kept only after a second start-time read matches, and the
-tracer is reaped only after that scan. PID numbers recovered from trace
-files are not signaled. Cleanup has one monotonic deadline for the
-stop confirmation and every later exit poll. A failed SIGSTOP does not
-wait, and the deadline expiring is a cleanup failure. An interrupt during
-pipe collection runs that cleanup before the tracer is reaped. Executables are
+tracer is killed. Timeout and interrupt SIGKILL the tracer's process group
+and then wait on the tracer's pidfd. The poll timeout is the time left until
+one monotonic deadline, computed immediately before the poll, and it is never
+negative. SIGINT is blocked until that wait finishes and is raised again
+after the tracer is reaped. A child that has left the group is not signaled.
+PID numbers recovered from trace files are not signaled. The deadline
+expiring is a cleanup failure. An interrupt during pipe collection runs that
+cleanup before the tracer is reaped. Executables are
 staged outside the evidence directory on a filesystem that allows execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
@@ -176,18 +173,6 @@ def read_trace(path):
     return b"".join(chunks).decode("utf-8", "replace"), None
 
 
-def parent_pid(stat_text):
-    """ppid from a /proc/<pid>/stat line. comm may contain spaces and ')'."""
-    end = stat_text.rfind(")")
-    if end < 0:
-        return None
-    fields = stat_text[end + 2:].split()
-    if len(fields) < 2 or not fields[1].isdigit():
-        return None
-    parent = int(fields[1])
-    return parent if parent > 0 else None
-
-
 def task_state(pid):
     """Single-character proc state, or None when the task is gone.
 
@@ -272,55 +257,6 @@ def pin_task(pid):
         raise
 
 
-def descendant_pidfds(root_pid, root_start):
-    """Pidfds for live descendants of the pinned tracer. Never includes init.
-
-    The walk is abandoned when root_pid no longer has root_start, so a reused
-    tracer PID cannot contribute another process's children.
-    """
-    children = {}
-    starts = {}
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return []
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid <= 1:
-            continue
-        identity = task_identity(pid)
-        if identity is None:
-            continue
-        start, ppid = identity
-        starts[pid] = start
-        children.setdefault(ppid, []).append(pid)
-    if starts.get(root_pid) != root_start:
-        return []
-    found = []
-    seen = {root_pid}
-    stack = [root_pid]
-    while stack:
-        current = stack.pop()
-        for child in children.get(current, ()):
-            if child in seen or child <= 1:
-                continue
-            seen.add(child)
-            stack.append(child)
-            fd = open_verified_pidfd(child, starts[child])
-            if fd is not None:
-                found.append(fd)
-    return found
-
-
-def signal_pidfd(fd):
-    try:
-        signal.pidfd_send_signal(fd, signal.SIGKILL)
-    except OSError:
-        pass
-
-
 def process_group(stat_text):
     """pgrp from a /proc/<pid>/stat line. comm may contain spaces and ')'."""
     end = stat_text.rfind(")")
@@ -333,212 +269,75 @@ def process_group(stat_text):
     return group if group > 1 else None
 
 
-def group_member_pidfds(leader_pid):
-    """Pin tasks whose process group is leader_pid, excluding the leader.
+def blocked_sigint(action):
+    """Run action with SIGINT blocked, then raise it if one arrived.
 
-    A child that strace has forked, but not yet attached, is still in the
-    tracer's group. Signaling that verified pidfd reaps it when a parent-PID
-    walk does not see it. The leader itself is signaled through the pidfd
-    already held.
+    The signal is consumed while it is still blocked, so restoring the mask
+    does not deliver it a second time. A pending SIGINT replaces any other
+    result, including a cleanup timeout.
     """
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    interrupted = False
     try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return []
-    found = []
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid <= 1 or pid == leader_pid:
-            continue
-        identity = task_identity(pid)
-        if identity is None:
-            continue
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "surrogateescape")
-        except OSError:
-            continue
-        if process_group(stat_text) != leader_pid:
-            continue
-        fd = open_verified_pidfd(pid, identity[0])
-        if fd is not None:
-            found.append(fd)
-    return found
-
-
-class CleanupDeadline:
-    """One monotonic budget for every wait in one cleanup.
-
-    A keyboard interrupt records itself and does not abandon a wait. Leaving
-    this function early is how a second Ctrl-C used to keep the tracer stopped.
-    """
-
-    def __init__(self, deadline):
-        self.deadline = deadline
-        self.interrupted = False
-
-    def left(self):
-        return self.deadline - time.monotonic()
-
-    def expired(self):
-        return self.left() <= 0
-
-    def note_interrupt(self):
-        self.interrupted = True
-
-    def wait_pidfd(self, fd):
-        """Wait until fd's task has exited. Do not reap it."""
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
-        while True:
-            if self.expired():
-                raise TimeoutError("observation cleanup exceeded its deadline")
-            try:
-                if poller.poll(self.left() * 1000):
-                    return
-            except InterruptedError:
-                continue
-            except KeyboardInterrupt:
-                self.note_interrupt()
-
-    def wait_stop_or_exit(self, pid):
-        """Return ready, gone, expired, or interrupt. Do not reap the pid.
-
-        waitid has no timeout. WNOHANG plus a short poll is the deadline.
-        A denied SIGSTOP must not call this: the task would never stop.
-        """
-        flags = os.WEXITED | os.WSTOPPED | os.WNOHANG | os.WNOWAIT
-        while True:
-            if self.expired():
-                return "expired"
-            try:
-                info = os.waitid(os.P_PID, pid, flags)
-            except InterruptedError:
-                continue
-            except KeyboardInterrupt:
-                self.note_interrupt()
-                return "interrupt"
-            except ChildProcessError:
-                return "gone"
-            if info is not None:
-                return "ready"
-            try:
-                select.poll().poll(min(self.left() * 1000, 50))
-            except InterruptedError:
-                continue
-            except KeyboardInterrupt:
-                self.note_interrupt()
-                return "interrupt"
-
-
-def signal_pinned(fds, cleanup):
-    """SIGKILL each pinned task and wait until it has exited, then close.
-
-    Only wait here once the tracer is already dead. A tracee can stay in
-    ptrace-stop until its tracer exits, so waiting while the tracer is
-    merely stopped does not return.
-    """
-    try:
-        for fd in fds:
-            signal_pidfd(fd)
-            cleanup.wait_pidfd(fd)
+        return action()
     finally:
-        for fd in fds:
-            os.close(fd)
+        if signal.SIGINT in signal.sigpending():
+            signal.sigwait([signal.SIGINT])
+            interrupted = True
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        if interrupted:
+            raise KeyboardInterrupt
+
+
+def kill_process_group(process, tracer):
+    """SIGKILL the tracer's process group. The pidfd is the fallback.
+
+    start_new_session made this PID the process-group leader, and it has not
+    been reaped, so the group id still names this observation. A child that
+    has left the group is not signaled.
+    """
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            signal.pidfd_send_signal(tracer.fd, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def wait_pidfd(fd, deadline):
+    """Wait until fd's task has exited or the deadline passes. Do not reap.
+
+    The timeout is read once, immediately before poll, and is never negative.
+    A negative poll timeout waits forever.
+    """
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            ready = poller.poll(remaining * 1000)
+        except InterruptedError:
+            continue
+        if ready:
+            return
+        if remaining == 0.0:
+            raise TimeoutError("observation cleanup exceeded its deadline")
 
 
 def terminate_observation(process, tracer, deadline):
-    """Kill the live observation through pidfds, not historical PID numbers.
+    """SIGKILL the tracer's process group, then wait for its pidfd.
 
-    The pinned tracer is stopped or killed first and is not reaped here, so
-    it cannot fork during the scan and its process group id cannot be reused.
-    Descendants are pinned while a stopped tracer is still their ancestor, so
-    a child that has called setsid is still visible. Tasks still in the
-    tracer's process group are pinned after that, including a startup child
-    that was never attached. Two passes catch a child forked while its parent
-    is being signaled. The caller reaps the tracer only after this returns.
-    Trace files are not read here; a FIFO planted under the artifact prefix
-    must not be able to block cleanup, and an exited worker's PID must not be
-    killed after reuse.
-
-    ``deadline`` is monotonic and covers the stop confirmation and every
-    exit poll. A failed SIGSTOP skips the stop wait and SIGKILLs. A keyboard
-    interrupt continues to that kill instead of leaving the tracer stopped.
-    When the deadline passes with the tracer still live, this raises
-    TimeoutError.
+    SIGINT is blocked for the kill and the wait, then raised again. The
+    caller reaps afterwards. The tracer is not reaped here. Trace files are
+    not read. When the deadline passes with the tracer still live, this
+    raises TimeoutError.
     """
-    cleanup = CleanupDeadline(deadline)
-    phase = "kill"
-    try:
-        try:
-            signal.pidfd_send_signal(tracer.fd, signal.SIGSTOP)
-        except OSError:
-            phase = "kill"
-        except KeyboardInterrupt:
-            cleanup.note_interrupt()
-            phase = "kill"
-        else:
-            outcome = cleanup.wait_stop_or_exit(process.pid)
-            if outcome == "gone":
-                phase = "gone"
-            elif outcome == "ready":
-                identity = task_identity(process.pid)
-                if identity is not None and identity[0] == tracer.start and task_state(process.pid) in {"T", "t"}:
-                    phase = "stopped"
-                elif identity is None or identity[0] != tracer.start:
-                    phase = "gone"
-                else:
-                    phase = "kill"
-            else:
-                phase = "kill"
-        if phase == "gone":
-            if cleanup.interrupted:
-                raise KeyboardInterrupt
-            return
-        pinned = []
-        tracer_exited = phase != "stopped"
-        try:
-            if phase == "stopped":
-                identity = task_identity(process.pid)
-                if identity is not None and identity[0] == tracer.start:
-                    pinned.extend(descendant_pidfds(process.pid, tracer.start))
-                    pinned.extend(group_member_pidfds(process.pid))
-                    for fd in pinned:
-                        signal_pidfd(fd)
-            signal_pidfd(tracer.fd)
-            cleanup.wait_pidfd(tracer.fd)
-            tracer_exited = True
-            for fd in pinned:
-                cleanup.wait_pidfd(fd)
-        finally:
-            if not tracer_exited:
-                signal_pidfd(tracer.fd)
-            for fd in pinned:
-                os.close(fd)
-        identity = task_identity(process.pid)
-        if identity is not None and identity[0] == tracer.start:
-            state = task_state(process.pid)
-            if state not in {"Z", "X"}:
-                raise OSError(f"tracer pid {process.pid} is {state} after its pidfd reported exit")
-            for _ in range(2):
-                identity = task_identity(process.pid)
-                if identity is None or identity[0] != tracer.start:
-                    break
-                signal_pinned(group_member_pidfds(process.pid), cleanup)
-    except KeyboardInterrupt:
-        cleanup.note_interrupt()
-        signal_pidfd(tracer.fd)
-        try:
-            cleanup.wait_pidfd(tracer.fd)
-        except TimeoutError:
-            raise
-        except KeyboardInterrupt:
-            cleanup.note_interrupt()
-    if task_state(process.pid) not in {"Z", "X", None} and cleanup.expired():
-        raise TimeoutError("observation cleanup exceeded its deadline")
-    if cleanup.interrupted:
-        raise KeyboardInterrupt
+    def action():
+        kill_process_group(process, tracer)
+        wait_pidfd(tracer.fd, deadline)
+
+    blocked_sigint(action)
 
 
 def close_pipes(process):
@@ -550,47 +349,25 @@ def close_pipes(process):
                 pass
 
 
-def drain_output(process, deadline):
-    """Read remaining stdout and stderr until the cleanup deadline."""
-    left = deadline - time.monotonic()
-    if process.stdout is None or process.stdout.closed:
-        if left > 0:
-            try:
-                process.wait(timeout=left)
-            except subprocess.TimeoutExpired:
-                pass
-        return b"", b""
-    if left <= 0:
+def reap_tracer(process, deadline):
+    """Close the pipes and wait for the tracer. Do not block past the deadline."""
+    def action():
         close_pipes(process)
-        return b"", b""
-    try:
-        stdout, stderr = process.communicate(timeout=left)
-    except subprocess.TimeoutExpired as expired:
-        stdout = expired.stdout or b""
-        stderr = expired.stderr or b""
-        close_pipes(process)
-        left = deadline - time.monotonic()
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            process.wait(timeout=0 if left <= 0 else left)
+            process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             pass
-    except KeyboardInterrupt:
-        close_pipes(process)
-        left = deadline - time.monotonic()
-        try:
-            process.wait(timeout=0 if left <= 0 else left)
-        except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
-            pass
-        raise
-    return stdout or b"", stderr or b""
+
+    blocked_sigint(action)
 
 
 def collect_output(process, deadline, timeout):
     """Read stdout and stderr until EOF or the deadline. Do not reap.
 
     Popen.communicate reaps an exited child from inside its KeyboardInterrupt
-    handler, before the caller can scan the process group. A holder of the
-    output pipe then survives. This read leaves the child unreaped.
+    handler. This read leaves the child unreaped so cleanup can signal its
+    process group first.
     """
     streams = [stream for stream in (process.stdout, process.stderr) if stream is not None]
     chunks = {stream: [] for stream in streams}
@@ -613,17 +390,18 @@ def collect_output(process, deadline, timeout):
 
     pending = set(index)
     while pending:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            stdout, stderr = captured()
-            raise subprocess.TimeoutExpired(process.args, timeout, output=stdout, stderr=stderr)
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            events = poller.poll(left * 1000)
+            events = poller.poll(remaining * 1000)
         except InterruptedError:
             continue
         if not events:
-            stdout, stderr = captured()
-            raise subprocess.TimeoutExpired(process.args, timeout, output=stdout, stderr=stderr)
+            if remaining == 0.0:
+                stdout, stderr = captured()
+                raise subprocess.TimeoutExpired(
+                    process.args, timeout, output=stdout, stderr=stderr
+                )
+            continue
         for fd, _mask in events:
             stream = index.get(fd)
             if stream is None:
@@ -642,47 +420,43 @@ def collect_output(process, deadline, timeout):
     return captured()
 
 
-def finish_interrupted(process, tracer, timeout):
-    """Run cleanup, then reap. The scan happens before wait."""
-    cleanup_deadline = time.monotonic() + timeout
-    try:
-        terminate_observation(process, tracer, cleanup_deadline)
-    finally:
-        close_pipes(process)
-        left = cleanup_deadline - time.monotonic()
-        try:
-            process.wait(timeout=0 if left <= 0 else left)
-        except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
-            pass
-
-
 def collect_observation(process, tracer, timeout):
-    """Read the tracer's pipes. On SIGINT, scan its group before reaping it.
+    """Read the tracer's pipes. On SIGINT, kill its group before reaping it.
 
     Returns ``(timed_out, cleanup_failure, stdout, stderr)``. A keyboard
-    interrupt is raised again after cleanup. ``Popen.communicate`` is not
-    used for this wait: its handler reaps an exited tracer before the
-    caller can see the interrupt.
+    interrupt is raised again after the tracer is reaped. ``Popen.communicate``
+    is not used for this wait: its handler reaps an exited tracer before the
+    caller can kill the rest of the process group.
     """
     deadline = time.monotonic() + timeout
     try:
         stdout, stderr = collect_output(process, deadline, timeout)
-        left = deadline - time.monotonic()
-        process.wait(timeout=0 if left <= 0 else left)
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise subprocess.TimeoutExpired(
+                process.args, timeout, output=stdout, stderr=stderr
+            ) from None
         return False, None, stdout, stderr
     except subprocess.TimeoutExpired as expired:
-        stdout = expired.stdout or b""
-        stderr = expired.stderr or b""
+        stdout = expired.stdout if expired.stdout is not None else b""
+        stderr = expired.stderr if expired.stderr is not None else b""
         cleanup_deadline = time.monotonic() + timeout
         failure = None
         try:
             terminate_observation(process, tracer, cleanup_deadline)
         except TimeoutError as error:
             failure = str(error)
-        extra_out, extra_err = drain_output(process, cleanup_deadline)
-        return True, failure, stdout + extra_out, stderr + extra_err
+        finally:
+            reap_tracer(process, cleanup_deadline)
+        return True, failure, stdout, stderr
     except KeyboardInterrupt:
-        finish_interrupted(process, tracer, timeout)
+        cleanup_deadline = time.monotonic() + timeout
+        try:
+            terminate_observation(process, tracer, cleanup_deadline)
+        finally:
+            reap_tracer(process, cleanup_deadline)
         raise
 
 
@@ -1090,12 +864,12 @@ def observe(strace, command, prefix, work, timeout, threads=False):
         if tracer is None:
             reap_unpinned(process, timeout)
             raise OSError("could not pin the tracer task")
-        # Stop the tasks before any artifact open. The tracee can create a
+        # On timeout or interrupt, the process group is killed before this
+        # returns and before any artifact is opened. The tracee can create a
         # FIFO whose name matches a trace, and a blocking open would never
-        # reach the timeout report. The tracer is killed before the
-        # process-group scan and reaped only after it. --kill-on-exit
-        # then also kills a reparented tracee strace had attached. strace is
-        # in its own session, so the terminal's SIGINT does not reach it.
+        # reach the timeout report. --kill-on-exit also kills a tracee that
+        # has called setsid. strace is in its own session, so the terminal's
+        # SIGINT does not reach it.
         timed_out, cleanup_failure, stdout, stderr = collect_observation(process, tracer, timeout)
         prefix.with_suffix(".stdout").write_bytes(stdout)
         prefix.with_suffix(".stderr").write_bytes(stderr)

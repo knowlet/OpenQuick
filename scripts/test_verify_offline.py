@@ -79,21 +79,70 @@ def mode_bits_allow_execute(info):
     return bool(mode & stat.S_IXOTH)
 
 
-def grant_named_user_execute(path):
-    """Root-owned file whose only execute grant for this user is a POSIX ACL."""
-    subprocess.run(["sudo", "-n", "chown", "root:root", str(path)], check=True)
-    subprocess.run(["sudo", "-n", "chmod", "0640", str(path)], check=True)
-    uid = os.getuid()
+def passwordless_sudo():
+    try:
+        result = subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False)
+    except OSError:
+        return False
+    return result.returncode == 0
+
+
+def foreign_caller_ids():
+    """Uid and gid that will act as the caller for a foreign-owned fixture.
+
+    Root drops to an unprivileged account. Any other user needs passwordless
+    sudo to chown the fixture to root. Neither available is a failure, not a
+    skipped test.
+    """
+    if os.geteuid() == 0:
+        try:
+            import pwd
+            entry = pwd.getpwnam("nobody")
+            uid, gid = entry.pw_uid, entry.pw_gid
+        except KeyError:
+            uid, gid = 65534, 65534
+        if uid == 0 or gid == 0:
+            raise AssertionError(
+                "prerequisite: no unprivileged uid and gid are available to drop to from root"
+            )
+        return uid, gid
+    if not passwordless_sudo():
+        raise AssertionError(
+            "prerequisite: foreign-owner staging needs root or passwordless sudo "
+            "(sudo -n true failed). docs/acceptance.md requires one of those "
+            "for the acceptance block"
+        )
+    return os.geteuid(), os.getegid()
+
+
+def _acl_blob(uid):
     undefined = 0xFFFFFFFF
     entries = (
         (0x01, 6, undefined),  # owner rw-
-        (0x02, 5, uid),        # this user r-x
+        (0x02, 5, uid),        # named user r-x
         (0x04, 4, undefined),  # owning group r--
         (0x10, 5, undefined),  # mask r-x
         (0x20, 0, undefined),  # other ---
     )
     blob = struct.pack("<I", 2)
     blob += b"".join(struct.pack("<HHI", tag, perm, ident) for tag, perm, ident in entries)
+    return blob
+
+
+def make_root_owned(path, mode, acl_uid=None):
+    """Own path as root:root with mode. Optionally grant acl_uid r-x by ACL."""
+    if os.geteuid() == 0:
+        os.chown(path, 0, 0)
+        os.chmod(path, mode)
+    else:
+        subprocess.run(["sudo", "-n", "chown", "root:root", str(path)], check=True)
+        subprocess.run(["sudo", "-n", "chmod", f"{mode:04o}", str(path)], check=True)
+    if acl_uid is None:
+        return
+    blob = _acl_blob(acl_uid)
+    if os.geteuid() == 0:
+        os.setxattr(path, "system.posix_acl_access", blob)
+        return
     subprocess.run(
         [
             "sudo", "-n", "python3", "-c",
@@ -103,6 +152,53 @@ def grant_named_user_execute(path):
         input=blob,
         check=True,
     )
+
+
+def run_as_foreign_caller(directory, work):
+    """Run work(uid) as an unprivileged caller. Root drops; others stay put.
+
+    directory is given to the dropped uid so that caller can create the staged
+    copy. The fixture files inside it stay owned by root.
+    """
+    uid, gid = foreign_caller_ids()
+    if os.geteuid() != 0:
+        work(uid)
+        return
+    os.chown(directory, uid, gid)
+    os.chmod(directory, 0o700)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(read_fd)
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            if os.geteuid() != uid or os.geteuid() == 0:
+                raise AssertionError(f"did not drop privileges, euid {os.geteuid()}")
+            work(uid)
+            os.write(write_fd, b"\0")
+        except BaseException:
+            import traceback
+            os.write(write_fd, traceback.format_exc().encode("utf-8", "replace")[:1_000_000])
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    _pid, status = os.waitpid(pid, 0)
+    chunks = []
+    while True:
+        piece = os.read(read_fd, 65536)
+        if not piece:
+            break
+        chunks.append(piece)
+    os.close(read_fd)
+    message = b"".join(chunks)
+    if message == b"\0" and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+        return
+    detail = message.decode("utf-8", "replace").strip()
+    if os.WIFSIGNALED(status):
+        detail = f"killed by signal {os.WTERMSIG(status)}\n{detail}"
+    raise AssertionError(detail or f"unprivileged caller exited with status {status}")
 
 
 def alive(pid):
@@ -584,10 +680,11 @@ class TerminationTests(unittest.TestCase):
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")
         marker = f"openquick-observer-reparent-{os.getpid()}-{time.time_ns()}"
-        # The child inherits `parent` from the fork, so it does not read a PID
-        # file the parent might not have flushed. It waits for the pipe byte,
-        # then for the parent to exit, and records whichever reaper adopted
-        # it. That reaper is PID 1 only when no ancestor is a child subreaper.
+        # The child inherits `parent` and a pidfd opened before fork, so it
+        # does not read a PID file the parent might not have flushed and does
+        # not pidfd_open a recycled PID. It waits for the pipe byte, then for
+        # the parent to exit, and records whichever reaper adopted it. That
+        # reaper is PID 1 only when no ancestor is a child subreaper.
         script = """
 import os
 import select
@@ -595,21 +692,17 @@ import sys
 work = sys.argv[1]
 read_fd, write_fd = os.pipe()
 parent = os.getpid()
+parent_fd = os.pidfd_open(parent)
 if os.fork() == 0:
     os.close(write_fd)
     token = os.read(read_fd, 1)
     os.close(read_fd)
     if token != b"x":
         os._exit(2)
-    try:
-        parent_fd = os.pidfd_open(parent)
-    except OSError:
-        parent_fd = -1
-    if parent_fd >= 0:
-        poller = select.poll()
-        poller.register(parent_fd, select.POLLIN)
-        poller.poll(5000)
-        os.close(parent_fd)
+    poller = select.poll()
+    poller.register(parent_fd, select.POLLIN)
+    poller.poll(5000)
+    os.close(parent_fd)
     deadline = 0
     while os.getppid() == parent and deadline < 50:
         select.poll().poll(10)
@@ -624,6 +717,7 @@ if os.fork() == 0:
     os.close(proof)
     select.poll().poll(120000)
     os._exit(0)
+os.close(parent_fd)
 os.close(read_fd)
 os.write(write_fd, b"x")
 os.close(write_fd)
@@ -859,49 +953,102 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(os.access(destination, os.X_OK, effective_ids=True))
                 self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
 
+    def test_foreign_owner_cases_fail_without_root_or_sudo(self):
+        with mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(
+            sys.modules[__name__], "passwordless_sudo", return_value=False
+        ):
+            with self.assertRaises(AssertionError) as caught:
+                foreign_caller_ids()
+        message = str(caught.exception)
+        self.assertIn("prerequisite", message)
+        self.assertIn("passwordless sudo", message)
+
     def test_stage_grants_owner_execute_for_a_foreign_0655_source(self):
-        self.assertNotEqual(os.geteuid(), 0)
+        caller_uid, _caller_gid = foreign_caller_ids()
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
             with executable_directory(evidence) as root:
                 source = root / "foreign"
                 shutil.copy("/bin/true", source)
-                subprocess.run(["sudo", "-n", "chown", "root:root", str(source)], check=True)
-                subprocess.run(["sudo", "-n", "chmod", "0655", str(source)], check=True)
-                info = source.stat()
-                self.assertNotEqual(info.st_uid, os.geteuid())
-                self.assertEqual(stat.S_IMODE(info.st_mode), 0o655)
-                self.assertTrue(mode_bits_allow_execute(info))
-                self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
-                destination, digest = verify_offline.stage_executable(source, root / "staged-foreign")
-                staged_mode = stat.S_IMODE(destination.stat().st_mode)
-                self.assertEqual(staged_mode, 0o755)
-                self.assertEqual(destination.stat().st_uid, os.geteuid())
-                self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
-                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+                make_root_owned(source, 0o655)
+
+                def check(uid):
+                    self.assertEqual(uid, caller_uid)
+                    self.assertNotEqual(os.geteuid(), 0)
+                    self.assertEqual(os.geteuid(), uid)
+                    info = source.stat()
+                    self.assertNotEqual(info.st_uid, os.geteuid())
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o655)
+                    self.assertTrue(mode_bits_allow_execute(info))
+                    self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
+                    destination, digest = verify_offline.stage_executable(
+                        source, root / "staged-foreign"
+                    )
+                    staged_mode = stat.S_IMODE(destination.stat().st_mode)
+                    self.assertEqual(staged_mode, 0o755)
+                    self.assertEqual(destination.stat().st_uid, os.geteuid())
+                    self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+                    self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+                run_as_foreign_caller(root, check)
+
+    def test_stage_grants_owner_read_for_a_foreign_0055_script(self):
+        foreign_caller_ids()
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                source = root / "script"
+                source.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+                make_root_owned(source, 0o055)
+
+                def check(_uid):
+                    info = source.stat()
+                    self.assertNotEqual(info.st_uid, os.geteuid())
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o055)
+                    self.assertTrue(os.access(source, os.R_OK | os.X_OK, effective_ids=True))
+                    destination, _digest = verify_offline.stage_executable(
+                        source, root / "staged-script"
+                    )
+                    staged_mode = stat.S_IMODE(destination.stat().st_mode)
+                    self.assertEqual(staged_mode, 0o555)
+                    self.assertTrue(staged_mode & stat.S_IRUSR)
+                    self.assertTrue(staged_mode & stat.S_IXUSR)
+                    self.assertEqual(destination.stat().st_uid, os.geteuid())
+                    completed = subprocess.run([destination], check=False, capture_output=True)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+
+                run_as_foreign_caller(root, check)
 
     def test_stage_accepts_execute_granted_only_by_a_named_user_acl(self):
-        self.assertNotEqual(os.geteuid(), 0)
+        caller_uid, _caller_gid = foreign_caller_ids()
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
             with executable_directory(evidence) as root:
                 source = root / "acl-source"
                 shutil.copy("/bin/true", source)
-                grant_named_user_execute(source)
-                info = source.stat()
-                self.assertNotEqual(info.st_uid, os.geteuid())
-                self.assertNotIn(info.st_gid, set(os.getgroups()) | {os.getegid()})
-                self.assertFalse(mode_bits_allow_execute(info))
-                self.assertEqual(stat.S_IMODE(info.st_mode) & stat.S_IXOTH, 0)
-                self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
-                destination, digest = verify_offline.stage_executable(source, root / "staged-acl")
-                self.assertEqual(
-                    stat.S_IMODE(destination.stat().st_mode) & 0o777,
-                    (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IXUSR,
-                )
-                self.assertTrue(stat.S_IMODE(destination.stat().st_mode) & stat.S_IXUSR)
-                self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
-                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+                make_root_owned(source, 0o640, acl_uid=caller_uid)
+
+                def check(uid):
+                    self.assertEqual(os.geteuid(), uid)
+                    self.assertNotEqual(os.geteuid(), 0)
+                    info = source.stat()
+                    self.assertNotEqual(info.st_uid, os.geteuid())
+                    self.assertNotIn(info.st_gid, set(os.getgroups()) | {os.getegid()})
+                    self.assertFalse(mode_bits_allow_execute(info))
+                    self.assertEqual(stat.S_IMODE(info.st_mode) & stat.S_IXOTH, 0)
+                    self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
+                    destination, digest = verify_offline.stage_executable(
+                        source, root / "staged-acl"
+                    )
+                    self.assertEqual(
+                        stat.S_IMODE(destination.stat().st_mode) & 0o777,
+                        (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IRUSR | stat.S_IXUSR,
+                    )
+                    self.assertTrue(stat.S_IMODE(destination.stat().st_mode) & stat.S_IXUSR)
+                    self.assertEqual(digest, hashlib.sha256(source.read_bytes()).hexdigest())
+                    self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+                run_as_foreign_caller(root, check)
 
     def test_stage_checks_the_opened_inode_not_a_replaced_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -912,13 +1059,13 @@ class ReportTests(unittest.TestCase):
                 source.chmod(0o755)
                 original = source.read_bytes()
                 swapped = {"done": False}
-                real_access = verify_offline.os.access
+                real_faccessat2 = verify_offline.kernel_faccessat2
 
-                def access(path, mode, **kwargs):
+                def faccessat2(path, mode, flags):
                     text = os.fsdecode(path)
                     if not text.startswith("/proc/self/fd/"):
                         raise AssertionError(f"execute check resolved a path: {text}")
-                    if mode != os.X_OK or not kwargs.get("effective_ids"):
+                    if mode != os.X_OK or flags != verify_offline.AT_EACCESS:
                         raise AssertionError("execute check did not ask for effective execute")
                     if not swapped["done"]:
                         swapped["done"] = True
@@ -926,9 +1073,9 @@ class ReportTests(unittest.TestCase):
                         decoy.write_bytes(b"replaced-after-open")
                         decoy.chmod(0o644)
                         os.rename(decoy, source)
-                    return real_access(path, mode, **kwargs)
+                    return real_faccessat2(path, mode, flags)
 
-                with mock.patch.object(verify_offline.os, "access", access):
+                with mock.patch.object(verify_offline, "kernel_faccessat2", faccessat2):
                     destination, digest = verify_offline.stage_executable(source, root / "staged-stable")
                 self.assertTrue(swapped["done"])
                 self.assertEqual(source.read_bytes(), b"replaced-after-open")
@@ -936,6 +1083,36 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(digest, hashlib.sha256(original).hexdigest())
                 self.assertEqual(destination.read_bytes(), original)
                 self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+    def test_execute_check_does_not_use_libc_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with executable_directory(evidence) as root:
+                source = root / "direct"
+                shutil.copy("/bin/true", source)
+                source.chmod(0o755)
+
+                def access(*_args, **_kwargs):
+                    raise AssertionError("libc access used for the execute check")
+
+                with mock.patch.object(verify_offline.os, "access", access):
+                    destination, _digest = verify_offline.stage_executable(
+                        source, root / "staged-direct"
+                    )
+                self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
+
+    def test_faccessat2_reports_an_unsupported_configuration(self):
+        with self.assertRaises(OSError) as caught:
+            verify_offline.interpret_faccessat2(-1, errno.ENOSYS)
+        self.assertIn("unsupported configuration", str(caught.exception))
+        self.assertFalse(verify_offline.interpret_faccessat2(-1, errno.EACCES))
+        self.assertTrue(verify_offline.interpret_faccessat2(0, 0))
+        uname = os.uname_result(("sys", "node", "release", "version", "not-a-machine"))
+        with mock.patch.object(verify_offline.os, "uname", return_value=uname):
+            with self.assertRaises(OSError) as caught:
+                verify_offline.kernel_faccessat2("/bin/true", os.X_OK, verify_offline.AT_EACCESS)
+        self.assertIn("unsupported configuration", str(caught.exception))
+        self.assertIn("not-a-machine", str(caught.exception))
 
     def test_stage_rejects_a_fifo_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:

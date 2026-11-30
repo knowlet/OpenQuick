@@ -10,8 +10,14 @@ is NULL. strace runs with --kill-on-exit, so a reparented tracee dies when the
 tracer is killed. Timeout and interrupt SIGKILL the tracer's process group
 and then wait on the tracer's pidfd. The poll timeout is the time left until
 one monotonic deadline, computed immediately before the poll, and it is never
-negative. SIGINT is blocked until that wait finishes and is raised again
-after the tracer is reaped. A child that has left the group is not signaled.
+negative. SIGINT stays blocked across the kill, the wait, and the reap.
+Restoring the previous mask lets the process's SIGINT disposition decide
+delivery. A denied process-group signal is a cleanup failure even when the
+pidfd fallback kills the tracer. Each pass over the pipes checks the deadline
+before reading, and bytes already collected are kept. A child that has left
+the group is not signaled. If the tracer is reaped in the instant before
+KeyboardInterrupt is delivered, a later killpg addresses that numeric
+process-group id, which the kernel may already have reused.
 PID numbers recovered from trace files are not signaled. The deadline
 expiring is a cleanup failure. An interrupt during pipe collection runs that
 cleanup before the tracer is reaped. Executables are
@@ -269,40 +275,24 @@ def process_group(stat_text):
     return group if group > 1 else None
 
 
-def blocked_sigint(action):
-    """Run action with SIGINT blocked, then raise it if one arrived.
-
-    The signal is consumed while it is still blocked, so restoring the mask
-    does not deliver it a second time. A pending SIGINT replaces any other
-    result, including a cleanup timeout.
-    """
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
-    interrupted = False
-    try:
-        return action()
-    finally:
-        if signal.SIGINT in signal.sigpending():
-            signal.sigwait([signal.SIGINT])
-            interrupted = True
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        if interrupted:
-            raise KeyboardInterrupt
-
-
 def kill_process_group(process, tracer):
     """SIGKILL the tracer's process group. The pidfd is the fallback.
 
     start_new_session made this PID the process-group leader, and it has not
     been reaped, so the group id still names this observation. A child that
-    has left the group is not signaled.
+    has left the group is not signaled. A denied group signal is reported
+    even when the pidfd fallback kills the tracer: a child strace has forked
+    but not yet attached is only covered by the group signal.
     """
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
+    except OSError as error:
         try:
             signal.pidfd_send_signal(tracer.fd, signal.SIGKILL)
         except OSError:
             pass
+        return f"could not signal the tracer process group: {error.strerror}"
+    return None
 
 
 def wait_pidfd(fd, deadline):
@@ -328,16 +318,20 @@ def wait_pidfd(fd, deadline):
 def terminate_observation(process, tracer, deadline):
     """SIGKILL the tracer's process group, then wait for its pidfd.
 
-    SIGINT is blocked for the kill and the wait, then raised again. The
-    caller reaps afterwards. The tracer is not reaped here. Trace files are
-    not read. When the deadline passes with the tracer still live, this
-    raises TimeoutError.
+    Returns a cleanup failure when the group signal is denied. The caller
+    reaps and holds SIGINT blocked across this wait and that reap. The tracer
+    is not reaped here. Trace files are not read. When the deadline passes
+    with the tracer still live, this raises TimeoutError. A group-signal
+    failure is included in that error.
     """
-    def action():
-        kill_process_group(process, tracer)
+    failure = kill_process_group(process, tracer)
+    try:
         wait_pidfd(tracer.fd, deadline)
-
-    blocked_sigint(action)
+    except TimeoutError:
+        if failure:
+            raise TimeoutError(f"{failure}; observation cleanup exceeded its deadline") from None
+        raise
+    return failure
 
 
 def close_pipes(process):
@@ -351,15 +345,30 @@ def close_pipes(process):
 
 def reap_tracer(process, deadline):
     """Close the pipes and wait for the tracer. Do not block past the deadline."""
-    def action():
-        close_pipes(process)
-        remaining = max(0.0, deadline - time.monotonic())
-        try:
-            process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            pass
+    close_pipes(process)
+    remaining = max(0.0, deadline - time.monotonic())
+    try:
+        process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        pass
 
-    blocked_sigint(action)
+
+def finish_cleanup(process, tracer, deadline):
+    """Kill, wait, and reap under one SIGINT mask, then restore it.
+
+    Restoring the mask lets the process's SIGINT disposition decide delivery.
+    This function does not raise KeyboardInterrupt.
+    """
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    try:
+        try:
+            failure = terminate_observation(process, tracer, deadline)
+        except TimeoutError as error:
+            failure = str(error)
+        reap_tracer(process, deadline)
+        return failure
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def collect_output(process, deadline, timeout):
@@ -390,17 +399,17 @@ def collect_output(process, deadline, timeout):
 
     pending = set(index)
     while pending:
+        if time.monotonic() >= deadline:
+            stdout, stderr = captured()
+            raise subprocess.TimeoutExpired(
+                process.args, timeout, output=stdout, stderr=stderr
+            )
         remaining = max(0.0, deadline - time.monotonic())
         try:
             events = poller.poll(remaining * 1000)
         except InterruptedError:
             continue
         if not events:
-            if remaining == 0.0:
-                stdout, stderr = captured()
-                raise subprocess.TimeoutExpired(
-                    process.args, timeout, output=stdout, stderr=stderr
-                )
             continue
         for fd, _mask in events:
             stream = index.get(fd)
@@ -442,21 +451,10 @@ def collect_observation(process, tracer, timeout):
     except subprocess.TimeoutExpired as expired:
         stdout = expired.stdout if expired.stdout is not None else b""
         stderr = expired.stderr if expired.stderr is not None else b""
-        cleanup_deadline = time.monotonic() + timeout
-        failure = None
-        try:
-            terminate_observation(process, tracer, cleanup_deadline)
-        except TimeoutError as error:
-            failure = str(error)
-        finally:
-            reap_tracer(process, cleanup_deadline)
+        failure = finish_cleanup(process, tracer, time.monotonic() + timeout)
         return True, failure, stdout, stderr
     except KeyboardInterrupt:
-        cleanup_deadline = time.monotonic() + timeout
-        try:
-            terminate_observation(process, tracer, cleanup_deadline)
-        finally:
-            reap_tracer(process, cleanup_deadline)
+        finish_cleanup(process, tracer, time.monotonic() + timeout)
         raise
 
 

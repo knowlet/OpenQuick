@@ -7,10 +7,14 @@ when thread mode is on, the flags include CLONE_THREAD, CLONE_UNTRACED is
 absent, the returned thread id has its own trace, and that trace ends with
 strace's terminal record. prlimit64 is a read only when its new-limit pointer
 is NULL. strace runs with --kill-on-exit, so a reparented tracee dies when the
-tracer is killed. Timeout and interrupt signal the tracer, its live descendants, and tasks
-still in its process group through pidfds kept only after a second
-start-time read matches. PID numbers recovered from trace files are not
-signaled. Executables are
+tracer is killed. Timeout and interrupt kill the pinned tracer and wait on
+its pidfd until it has exited, without reaping it, before scanning the
+process group. A scan while strace is still runnable can miss the startup
+child strace forks before it attaches, and --kill-on-exit does not cover
+that child. Survivors still in the tracer's process group are signaled
+through pidfds kept only after a second start-time read matches, and the
+tracer is reaped only after that scan. PID numbers recovered from trace
+files are not signaled. Executables are
 staged outside the evidence directory on a filesystem that allows execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
@@ -28,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import stat
@@ -177,6 +182,28 @@ def parent_pid(stat_text):
         return None
     parent = int(fields[1])
     return parent if parent > 0 else None
+
+
+def task_state(pid):
+    """Single-character proc state, or None when the task is gone.
+
+    This is the field after comm in /proc/<pid>/stat. Stopped is T or t.
+    An unreaped exit is Z or X.
+    """
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "surrogateescape")
+    except OSError:
+        return None
+    end = stat_text.rfind(")")
+    if end < 0:
+        return None
+    fields = stat_text[end + 2:].split()
+    if not fields:
+        return None
+    state = fields[0]
+    if len(state) != 1:
+        return None
+    return state
 
 
 def task_identity(pid):
@@ -336,39 +363,123 @@ def group_member_pidfds(leader_pid):
     return found
 
 
+def wait_pidfd_exit(fd):
+    """Block until the task pinned by fd has exited. Do not reap it."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    while True:
+        if poller.poll():
+            return
+
+
+def signal_pinned(fds):
+    """SIGKILL each pinned task and wait until it has exited, then close.
+
+    Only wait here once the tracer is already dead. A tracee can stay in
+    ptrace-stop until its tracer exits, so waiting while the tracer is
+    merely stopped does not return.
+    """
+    try:
+        for fd in fds:
+            signal_pidfd(fd)
+            wait_pidfd_exit(fd)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def tracer_quiescent(process, tracer):
+    """Stop the pinned tracer, or kill it and leave the exit unreaped.
+
+    strace forks its startup child and only then attaches. A process-group
+    scan that finishes while that tracer is still runnable misses a child
+    forked after the scan. If strace then dies before attaching,
+    --kill-on-exit never applies and the child keeps the output pipes open.
+    SIGSTOP is confirmed from /proc before any scan. If the stop cannot be
+    confirmed, SIGKILL and a pidfd wait leave an unreaped zombie instead.
+    Either way the tracer cannot fork, and its pid is not released.
+    """
+    try:
+        signal.pidfd_send_signal(tracer.fd, signal.SIGSTOP)
+    except OSError:
+        pass
+    while True:
+        try:
+            os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            break
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return "gone"
+    identity = task_identity(process.pid)
+    if identity is not None and identity[0] == tracer.start and task_state(process.pid) in {"T", "t"}:
+        return "stopped"
+    signal_pidfd(tracer.fd)
+    wait_pidfd_exit(tracer.fd)
+    identity = task_identity(process.pid)
+    if identity is None or identity[0] != tracer.start:
+        return "gone"
+    state = task_state(process.pid)
+    if state not in {"Z", "X"}:
+        raise OSError(f"tracer pid {process.pid} is {state} after its pidfd reported exit")
+    return "exited"
+
+
 def terminate_observation(process, tracer):
     """Kill the live observation through pidfds, not historical PID numbers.
 
-    Descendants are pinned before the tracer is signaled, so a child that has
-    called setsid is still visible in the process tree. Tasks still in the
-    tracer's process group are pinned the same way, so a child the walk missed
-    is still signaled. Two passes catch a child forked while its parent is
-    being signaled. Trace files are not read here; a FIFO planted under the
-    artifact prefix must not be able to block cleanup, and an exited worker's
-    PID must not be killed after reuse.
+    The pinned tracer is stopped or killed first and is not reaped here, so
+    it cannot fork during the scan and its process group id cannot be reused.
+    Descendants are pinned while a stopped tracer is still their ancestor, so
+    a child that has called setsid is still visible. Tasks still in the
+    tracer's process group are pinned after that, including a startup child
+    that was never attached. Two passes catch a child forked while its parent
+    is being signaled. The caller reaps the tracer only after this returns.
+    Trace files are not read here; a FIFO planted under the artifact prefix
+    must not be able to block cleanup, and an exited worker's PID must not be
+    killed after reuse.
     """
+    phase = tracer_quiescent(process, tracer)
+    if phase == "gone":
+        return
+    # Pin while a stopped tracer cannot fork. Signal those tasks, but do not
+    # wait until the tracer itself has exited: a tracee does not leave
+    # ptrace-stop while its tracer is only stopped. The pidfd kill still runs
+    # when the pid's identity no longer matches, so a stopped tracer is not
+    # left behind.
+    pinned = []
+    tracer_exited = phase != "stopped"
+    try:
+        if phase == "stopped":
+            identity = task_identity(process.pid)
+            if identity is not None and identity[0] == tracer.start:
+                pinned.extend(descendant_pidfds(process.pid, tracer.start))
+                pinned.extend(group_member_pidfds(process.pid))
+                for fd in pinned:
+                    signal_pidfd(fd)
+            signal_pidfd(tracer.fd)
+            wait_pidfd_exit(tracer.fd)
+            tracer_exited = True
+        for fd in pinned:
+            wait_pidfd_exit(fd)
+    finally:
+        if not tracer_exited:
+            signal_pidfd(tracer.fd)
+        for fd in pinned:
+            os.close(fd)
+    identity = task_identity(process.pid)
+    if identity is None or identity[0] != tracer.start:
+        return
+    state = task_state(process.pid)
+    if state not in {"Z", "X"}:
+        raise OSError(f"tracer pid {process.pid} is {state} after its pidfd reported exit")
+    # The tracer is an unreaped zombie. Scan for a startup child forked
+    # before it stopped and for anything those children forked before dying.
     for _ in range(2):
         identity = task_identity(process.pid)
         if identity is None or identity[0] != tracer.start:
-            break
-        fds = descendant_pidfds(process.pid, tracer.start)
-        try:
-            for fd in fds:
-                signal_pidfd(fd)
-        finally:
-            for fd in fds:
-                os.close(fd)
-        identity = task_identity(process.pid)
-        if identity is None or identity[0] != tracer.start:
-            break
-        group = group_member_pidfds(process.pid)
-        try:
-            for fd in group:
-                signal_pidfd(fd)
-        finally:
-            for fd in group:
-                os.close(fd)
-    signal_pidfd(tracer.fd)
+            return
+        signal_pinned(group_member_pidfds(process.pid))
 
 
 def close_pipes(process):
@@ -807,8 +918,9 @@ def observe(strace, command, prefix, work, timeout, threads=False):
                 timed_out = True
                 # Stop the tasks before any artifact open. The tracee can create a
                 # FIFO whose name matches a trace, and a blocking open would never
-                # reach the timeout report. Killing strace then also kills a
-                # reparented tracee because of --kill-on-exit.
+                # reach the timeout report. The tracer is killed before the
+                # process-group scan and reaped only after it. --kill-on-exit
+                # then also kills a reparented tracee strace had attached.
                 terminate_observation(process, tracer)
                 stdout, stderr = drain_output(process, timeout)
             prefix.with_suffix(".stdout").write_bytes(stdout)

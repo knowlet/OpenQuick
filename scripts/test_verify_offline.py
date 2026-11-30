@@ -184,7 +184,20 @@ def run_as_foreign_caller(directory, work):
         finally:
             os._exit(0)
     os.close(write_fd)
-    _pid, status = os.waitpid(pid, 0)
+    # Read until the child closes the pipe, then wait. Waiting first deadlocks
+    # when the traceback is larger than the pipe buffer (64 KiB on Linux):
+    # the child blocks in write and the parent blocks in waitpid.
+    message, status = read_then_reap(read_fd, pid)
+    if message == b"\0" and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+        return
+    detail = message.decode("utf-8", "replace").strip()
+    if os.WIFSIGNALED(status):
+        detail = f"killed by signal {os.WTERMSIG(status)}\n{detail}"
+    raise AssertionError(detail or f"unprivileged caller exited with status {status}")
+
+
+def read_then_reap(read_fd, pid):
+    """Drain a child's pipe to EOF, then waitpid. Returns (bytes, status)."""
     chunks = []
     while True:
         piece = os.read(read_fd, 65536)
@@ -192,13 +205,89 @@ def run_as_foreign_caller(directory, work):
             break
         chunks.append(piece)
     os.close(read_fd)
-    message = b"".join(chunks)
-    if message == b"\0" and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
-        return
-    detail = message.decode("utf-8", "replace").strip()
-    if os.WIFSIGNALED(status):
-        detail = f"killed by signal {os.WTERMSIG(status)}\n{detail}"
-    raise AssertionError(detail or f"unprivileged caller exited with status {status}")
+    _pid, status = os.waitpid(pid, 0)
+    return b"".join(chunks), status
+
+
+def ancestors_allow_traverse(path, uid, gid):
+    """True when uid can search every existing ancestor of path.
+
+    The fixture directory itself is chowned for the dropped uid. An ancestor
+    such as /root with mode 0700 is not, and the dropped uid never reaches
+    the fixture.
+    """
+    current = Path(path).resolve()
+    for ancestor in current.parents:
+        try:
+            info = ancestor.stat()
+        except OSError:
+            return False
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid and mode & stat.S_IXUSR:
+            continue
+        if info.st_gid == gid and mode & stat.S_IXGRP:
+            continue
+        if mode & stat.S_IXOTH:
+            continue
+        return False
+    return True
+
+
+def foreign_owner_directory(evidence):
+    """Executable directory outside evidence that the dropped uid can reach.
+
+    The observer's staging directory is the right mount, but with /tmp and
+    /var/tmp noexec it can land on the checkout's target directory. When that
+    checkout is under a root-only ancestor, every foreign-owner case fails
+    before it stages a file.
+    """
+    uid, gid = foreign_caller_ids()
+    evidence = Path(evidence).resolve()
+    candidates = [Path("/var/tmp"), Path("/tmp"), Path("/dev/shm"), Path.cwd() / "target", Path.home()]
+    errors = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError as error:
+            errors.append(f"{candidate}: {error.strerror}")
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if verify_offline.within(resolved, evidence):
+            errors.append(f"{resolved}: inside the evidence directory")
+            continue
+        probe = resolved if resolved.exists() else resolved.parent
+        try:
+            options = verify_offline.mount_options(probe)
+        except OSError as error:
+            errors.append(f"{resolved}: {error}")
+            continue
+        if "noexec" in options:
+            errors.append(f"{resolved}: noexec")
+            continue
+        if not ancestors_allow_traverse(resolved, uid, gid):
+            errors.append(f"{resolved}: dropped uid {uid} cannot traverse an ancestor")
+            continue
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix="openquick-foreign-", dir=resolved))
+        except OSError as error:
+            errors.append(f"{resolved}: {error.strerror}")
+    raise AssertionError(
+        "foreign-owner fixtures need an executable directory whose ancestors "
+        "the unprivileged uid can traverse; " + "; ".join(errors)
+    )
+
+
+@contextlib.contextmanager
+def foreign_executable_directory(evidence):
+    path = foreign_owner_directory(evidence)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 def alive(pid):
@@ -660,6 +749,71 @@ class TerminationTests(unittest.TestCase):
                 proc.wait(timeout=5)
             self.kill_marked(marker)
 
+    def test_group_scan_runs_only_after_the_tracer_is_quiescent(self):
+        states = []
+        real_group = verify_offline.group_member_pidfds
+
+        def record(leader_pid):
+            states.append(verify_offline.task_state(leader_pid))
+            return real_group(leader_pid)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time\ntime.sleep(60)\n"],
+            start_new_session=True,
+        )
+        tracer = None
+        try:
+            tracer = verify_offline.pin_task(proc.pid)
+            self.assertIsNotNone(tracer)
+            with mock.patch.object(verify_offline, "group_member_pidfds", record):
+                verify_offline.terminate_observation(proc, tracer)
+            proc.wait(timeout=5)
+        finally:
+            if tracer is not None:
+                os.close(tracer.fd)
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+        self.assertTrue(states, "process group was not scanned")
+        self.assertTrue(
+            all(state in {"T", "t", "Z", "X"} for state in states),
+            f"scan ran while the tracer was runnable: {states}",
+        )
+        self.assertFalse(alive(proc.pid))
+
+    def test_privilege_drop_drains_a_pipe_larger_than_the_buffer(self):
+        payload = b"x" * (256 * 1024)
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(read_fd)
+                view = payload
+                while view:
+                    written = os.write(write_fd, view)
+                    if written <= 0:
+                        os._exit(2)
+                    view = view[written:]
+                os.close(write_fd)
+            except BaseException:
+                os._exit(3)
+            os._exit(0)
+        os.close(write_fd)
+
+        def interrupt(_signum, _frame):
+            raise TimeoutError("pipe drain deadlocked with the writer")
+
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        signal.alarm(10)
+        try:
+            message, status = read_then_reap(read_fd, pid)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertEqual(message, payload)
+        self.assertTrue(os.WIFEXITED(status))
+        self.assertEqual(os.WEXITSTATUS(status), 0)
+
     def test_keyboard_interrupt_during_pin_reaps_the_tracer(self):
         strace = shutil.which("strace")
         self.assertIsNotNone(strace, "strace is required")
@@ -736,9 +890,12 @@ class TerminationTests(unittest.TestCase):
         marker = f"openquick-observer-reparent-{os.getpid()}-{time.time_ns()}"
         # The child inherits `parent` and a pidfd opened before fork, so it
         # does not read a PID file the parent might not have flushed and does
-        # not pidfd_open a recycled PID. It waits for the pipe byte, then for
-        # the parent to exit, and records whichever reaper adopted it. That
-        # reaper is PID 1 only when no ancestor is a child subreaper.
+        # not pidfd_open a recycled PID. It calls setsid before writing the
+        # proof, so it is no longer in the tracer's process group: group
+        # cleanup cannot be what kills it. It then waits for the pipe byte
+        # and for the parent to exit, and records the reaper and its own
+        # session. The reaper is PID 1 only when no ancestor is a child
+        # subreaper. A tracer that never attached leaves this worker alive.
         script = """
 import os
 import select
@@ -746,13 +903,18 @@ import sys
 work = sys.argv[1]
 read_fd, write_fd = os.pipe()
 parent = os.getpid()
+parent_sid = os.getsid(0)
 parent_fd = os.pidfd_open(parent)
 if os.fork() == 0:
     os.close(write_fd)
+    try:
+        os.setsid()
+    except OSError:
+        os._exit(2)
     token = os.read(read_fd, 1)
     os.close(read_fd)
     if token != b"x":
-        os._exit(2)
+        os._exit(3)
     poller = select.poll()
     poller.register(parent_fd, select.POLLIN)
     poller.poll(5000)
@@ -761,12 +923,21 @@ if os.fork() == 0:
     while os.getppid() == parent and deadline < 50:
         select.poll().poll(10)
         deadline += 1
+    if os.getppid() == parent:
+        os._exit(4)
+    sid = os.getsid(0)
+    pgrp = os.getpgrp()
+    if sid == parent_sid or sid != os.getpid() or pgrp != os.getpid():
+        os._exit(5)
     proof = os.open(
         os.path.join(work, "proof"),
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
         0o644,
     )
-    os.write(proof, ("%d %d %d\\n" % (os.getpid(), parent, os.getppid())).encode("ascii"))
+    os.write(
+        proof,
+        ("%d %d %d %d %d\\n" % (os.getpid(), parent, os.getppid(), sid, pgrp)).encode("ascii"),
+    )
     os.fsync(proof)
     os.close(proof)
     select.poll().poll(120000)
@@ -797,7 +968,9 @@ os._exit(0)
                     4,
                 )
                 elapsed = time.monotonic() - started
-                worker, parent, ppid = (int(part) for part in (work / "proof").read_text(encoding="ascii").split())
+                worker, parent, ppid, sid, pgrp = (
+                    int(part) for part in (work / "proof").read_text(encoding="ascii").split()
+                )
                 worker_alive = alive(worker)
             finally:
                 signal.alarm(0)
@@ -805,6 +978,9 @@ os._exit(0)
                 self.kill_marked(marker)
         self.assertNotEqual(parent, ppid, "worker parent did not change")
         self.assertGreater(ppid, 0)
+        self.assertEqual(sid, worker, "worker did not become its own session")
+        self.assertNotEqual(sid, parent)
+        self.assertEqual(pgrp, worker, "worker stayed in the tracer process group")
         self.assertFalse(worker_alive)
         self.assertTrue(report["timeout"])
         self.assertIn("execution timed out", report["violations"])
@@ -1007,6 +1183,20 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(os.access(destination, os.X_OK, effective_ids=True))
                 self.assertEqual(subprocess.run([destination], check=False).returncode, 0)
 
+    def test_traverse_check_rejects_a_locked_ancestor(self):
+        uid, gid = 65534, 65534
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locked = root / "locked"
+            locked.mkdir()
+            os.chmod(locked, 0o700)
+            child = locked / "child"
+            child.mkdir()
+            owner = locked.stat().st_uid
+            if owner != uid:
+                self.assertFalse(ancestors_allow_traverse(child, uid, gid))
+            self.assertTrue(ancestors_allow_traverse(child, owner, locked.stat().st_gid))
+
     def test_foreign_owner_cases_fail_without_root_or_sudo(self):
         with mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(
             sys.modules[__name__], "passwordless_sudo", return_value=False
@@ -1021,7 +1211,7 @@ class ReportTests(unittest.TestCase):
         caller_uid, _caller_gid = foreign_caller_ids()
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
-            with executable_directory(evidence) as root:
+            with foreign_executable_directory(evidence) as root:
                 source = root / "foreign"
                 shutil.copy("/bin/true", source)
                 make_root_owned(source, 0o655)
@@ -1050,7 +1240,7 @@ class ReportTests(unittest.TestCase):
         foreign_caller_ids()
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
-            with executable_directory(evidence) as root:
+            with foreign_executable_directory(evidence) as root:
                 source = root / "script"
                 source.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
                 make_root_owned(source, 0o055)
@@ -1077,7 +1267,7 @@ class ReportTests(unittest.TestCase):
         caller_uid, _caller_gid = foreign_caller_ids()
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
-            with executable_directory(evidence) as root:
+            with foreign_executable_directory(evidence) as root:
                 source = root / "acl-source"
                 shutil.copy("/bin/true", source)
                 make_root_owned(source, 0o640, acl_uid=caller_uid)
@@ -1090,7 +1280,6 @@ class ReportTests(unittest.TestCase):
                     self.assertNotIn(info.st_gid, set(os.getgroups()) | {os.getegid()})
                     self.assertFalse(mode_bits_allow_execute(info))
                     self.assertEqual(stat.S_IMODE(info.st_mode) & stat.S_IXOTH, 0)
-                    self.assertTrue(os.access(source, os.X_OK, effective_ids=True))
                     destination, digest = verify_offline.stage_executable(
                         source, root / "staged-acl"
                     )
@@ -1242,6 +1431,9 @@ class AcceptanceCommandTests(unittest.TestCase):
         self.assertTrue(block.startswith("set -e\n"))
         self.assertIn("evidence=$(mktemp -d)\n", block)
         self.assertIn('--output-dir "$evidence"\n', block)
+        self.assertIn('--binary "$cli_binary"', block)
+        self.assertIn("openquick-build-artifacts.jsonl", block)
+        self.assertLess(block.index("cli_binary=$"), block.index("verify_offline.py"))
         self.assertLess(block.index("set -e\n"), block.index("verify_offline.py"))
         self.assertLess(block.index("mktemp -d"), block.index("verify_offline.py"))
         self.assertLess(block.index("verify_offline.py"), block.index("test_verify_offline.py"))

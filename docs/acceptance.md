@@ -55,7 +55,20 @@ Offline composition and effect observation on Linux, after installing the pinned
 ```sh
 set -e
 cargo test -p openquick --test offline_control_plane --locked --offline
-cargo build --workspace --release --locked --offline
+cargo build --workspace --release --locked --offline --message-format=json > /tmp/openquick-build-artifacts.jsonl
+cli_binary=$(python3 - <<'PY'
+import json
+from pathlib import Path
+rows = [json.loads(line) for line in Path('/tmp/openquick-build-artifacts.jsonl').read_text().splitlines() if line.strip()]
+matches = [row['executable'] for row in rows
+           if row.get('reason') == 'compiler-artifact'
+           and row.get('target', {}).get('name') == 'openquick'
+           and row.get('executable')]
+if not matches:
+    raise SystemExit('cargo did not report an openquick executable')
+print(matches[-1])
+PY
+)
 cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > /tmp/openquick-test-artifacts.jsonl
 e2e_binary=$(python3 - <<'PY'
 import json
@@ -68,11 +81,11 @@ print(next(row['executable'] for row in rows
 PY
 )
 evidence=$(mktemp -d)
-python3 scripts/verify_offline.py --e2e-binary "$e2e_binary" --output-dir "$evidence"
+python3 scripts/verify_offline.py --binary "$cli_binary" --e2e-binary "$e2e_binary" --output-dir "$evidence"
 python3 scripts/test_verify_offline.py
 ```
 
-The block stops at the first failing command. Each observer run gets a new empty directory from `mktemp`, so a previous evidence directory cannot make the observer exit before tracing and let the verifier unit tests decide the block's status. The first `cargo test` runs the suite without strace. `--no-run` only discovers the current integration-test executable. The observer copies that binary and the release CLI onto an executable filesystem outside the evidence directory, records the SHA-256 of each copy, and executes the copies, so a `noexec` evidence directory does not make the target `execve` fail. The source must be a regular file the caller can execute. The kernel's faccessat2 syscall decides that from the opened inode; a libc faccessat fallback is not used, and a kernel without faccessat2 is an unsupported configuration. The private copy keeps the source permission bits and adds owner read and execute. The acceptance block needs root or passwordless sudo (`sudo -n`). The foreign-owner staging tests always run: root drops to an unprivileged uid, and any other user uses `sudo -n` to build a root-owned fixture. If neither is available those tests fail with a prerequisite error. They are not skipped. The eight tests are traced with the CLI. A `clone` or `clone3` is accepted only for `CLONE_THREAD` without `CLONE_UNTRACED`, and only when the returned thread id has its own trace file ending in strace's terminal exit record. strace is started with `--kill-on-exit`, so a worker reparented after its parent exits dies when the tracer is killed. A timeout or interrupt signals the tracer and its live descendants through pidfds, and a pidfd is kept only when a second start-time read matches. PID numbers read from trace files are not signaled. An interrupt while the tracer is still being pinned kills and reaps that new process. Trace files and source binaries are opened with `O_NONBLOCK` and `O_NOFOLLOW` and must be regular files. The final pipe drain has the same deadline. `prlimit64` is accepted only when its new-limit pointer is `NULL`. See the [verification record](verification.md#offline-composition-and-concurrency-2026-10-25) for mutation controls and stress counts. The observer is a test, not a sandbox: it rejects unexpected effects after observing an execution. Its artifacts are outside the repository. No trace result authorizes connecting a real tool.
+The block stops at the first failing command. Each observer run gets a new empty directory from `mktemp`, so a previous evidence directory cannot make the observer exit before tracing and let the verifier unit tests decide the block's status. The first `cargo test` runs the suite without strace. `cargo build --message-format=json` reports the release executable it just built, and the observer receives that path as `--binary`. A `CARGO_TARGET_DIR` other than `target/` therefore cannot make the trace and hash describe a different file from the one this block built. `--no-run` only discovers the current integration-test executable. The observer copies that binary and the release CLI onto an executable filesystem outside the evidence directory, records the SHA-256 of each copy, and executes the copies, so a `noexec` evidence directory does not make the target `execve` fail. The source must be a regular file the caller can execute. The kernel's faccessat2 syscall decides that from the opened inode; a libc faccessat fallback is not used, and a kernel without faccessat2 is an unsupported configuration. The private copy keeps the source permission bits and adds owner read and execute. The acceptance block needs root or passwordless sudo (`sudo -n`). The foreign-owner staging tests always run: root drops to an unprivileged uid, and any other user uses `sudo -n` to build a root-owned fixture. If neither is available those tests fail with a prerequisite error. They are not skipped. The eight tests are traced with the CLI. A `clone` or `clone3` is accepted only for `CLONE_THREAD` without `CLONE_UNTRACED`, and only when the returned thread id has its own trace file ending in strace's terminal exit record. strace is started with `--kill-on-exit`, so a worker reparented after its parent exits dies when the tracer is killed, including one that has called `setsid` and left the tracer's process group. A timeout or interrupt stops the pinned tracer and waits until that task has exited without reaping it, then signals tasks still in its process group through pidfds. The tracer is reaped only after that scan. A pidfd is kept only when a second start-time read matches. PID numbers read from trace files are not signaled. An interrupt while the tracer is still being pinned kills and reaps that new process. Trace files and source binaries are opened with `O_NONBLOCK` and `O_NOFOLLOW` and must be regular files. The final pipe drain has the same deadline. `prlimit64` is accepted only when its new-limit pointer is `NULL`. See the [verification record](verification.md#offline-composition-and-concurrency-2026-10-25) for mutation controls and stress counts. The observer is a test, not a sandbox: it rejects unexpected effects after observing an execution. Its artifacts are outside the repository. No trace result authorizes connecting a real tool.
 
 The core requires `&mut self`; concurrency tests serialize trusted callers with a mutex and use barriers/channels, not timing sleeps. The current gateway always returns `IntegrationUnavailable`, including for a retained permit after cancellation. These tests validate that closed boundary and recorded local outcomes; they do not establish live cancellation revalidation, actual remote dispatch safety, or distributed exclusion.
 

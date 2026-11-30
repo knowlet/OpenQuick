@@ -11,13 +11,17 @@ tracer is killed. Timeout and interrupt signal the tracer and its live
 descendants through pidfds kept only after a second start-time read matches;
 PID numbers recovered from trace files are not signaled. Executables are
 staged outside the evidence directory on a filesystem that allows execution.
-The kernel decides execute access on the opened inode. The private copy keeps
-the source permission bits and grants its owner execute, because the caller
-owns the copy. Artifacts are retained.
+Execute access is the kernel faccessat2 syscall on the opened inode. A libc
+faccessat fallback is not used, and a kernel without faccessat2 is an
+unsupported configuration. The private copy keeps the source permission bits
+and grants its owner read and execute, because the caller owns the copy.
+Artifacts are retained.
 """
 
 import atexit
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -454,20 +458,82 @@ def snapshot(root):
     return result
 
 
+# Linux faccessat2(2). AT_EACCESS asks for the effective credentials. The
+# syscall follows symlinks, which is required for the /proc/self/fd magic link.
+AT_FDCWD = -100
+AT_EACCESS = 0x200
+_FACCESSAT2 = {
+    "x86_64": 439,
+    "i386": 439,
+    "i686": 439,
+    "aarch64": 439,
+    "armv7l": 439,
+    "armv6l": 439,
+    "riscv64": 439,
+    "ppc64le": 439,
+    "ppc64": 439,
+    "ppcle": 439,
+    "ppc": 439,
+    "s390x": 439,
+    "loongarch64": 439,
+}
+
+
+def interpret_faccessat2(rc, err):
+    """Map a faccessat2 result. ENOSYS is an unsupported configuration."""
+    if rc == 0:
+        return True
+    if err == errno.ENOSYS:
+        raise OSError(
+            "unsupported configuration: the kernel has no faccessat2 for effective credentials"
+        )
+    if err == errno.EACCES:
+        return False
+    raise OSError(err, os.strerror(err) if err else "faccessat2 failed")
+
+
+def kernel_faccessat2(path, mode, flags):
+    """Call the faccessat2 syscall. Do not use libc's faccessat fallback.
+
+    Under secure-execution mode, glibc (for example 2.32) implements
+    AT_EACCESS from stat mode bits, so a named POSIX ACL is ignored. A machine
+    whose syscall number is not known here is an unsupported configuration.
+    """
+    machine = os.uname().machine
+    number = _FACCESSAT2.get(machine)
+    if number is None:
+        raise OSError(
+            f"unsupported configuration: no faccessat2 syscall number for {machine}"
+        )
+    libc = ctypes.CDLL(None, use_errno=True)
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+    ctypes.set_errno(0)
+    rc = syscall(
+        ctypes.c_long(number),
+        ctypes.c_int(AT_FDCWD),
+        ctypes.c_char_p(os.fsencode(path)),
+        ctypes.c_int(mode),
+        ctypes.c_int(flags),
+    )
+    return interpret_faccessat2(rc, ctypes.get_errno())
+
+
 def opened_inode_executable(fd):
     """Whether this process may execute the inode already open on fd.
 
-    faccessat(AT_EACCESS) on /proc/self/fd/<fd> follows the kernel's magic
+    faccessat2(AT_EACCESS) on /proc/self/fd/<fd> follows the kernel's magic
     link to that inode. A directory entry replaced after open() is not the
     file that is checked or copied. The kernel applies mode bits, POSIX ACLs
-    and a noexec mount; a hand-written owner/group/other test does not.
+    and a noexec mount.
     """
     try:
-        return os.access(f"/proc/self/fd/{fd}", os.X_OK, effective_ids=True)
+        return kernel_faccessat2(f"/proc/self/fd/{fd}", os.X_OK, AT_EACCESS)
     except OSError as error:
-        raise OSError(
-            f"cannot check execute access for an opened file: {error.strerror}"
-        ) from error
+        if str(error).startswith("unsupported configuration:"):
+            raise
+        detail = error.strerror or str(error)
+        raise OSError(f"cannot check execute access for an opened file: {detail}") from error
 
 
 def unescape_mount(text):
@@ -576,14 +642,16 @@ def stage_executable(source, destination):
     """Copy source once. Return the copy and the SHA-256 of the bytes copied.
 
     The source must be a regular file this process can execute. That decision
-    comes from the kernel for the opened inode, so a named POSIX ACL counts
-    and a path replaced after open() does not. The caller owns the private
-    copy, so the owner bits apply to later execve calls. Owner execute is
-    set even when the source was executable only through group, other, or an
-    ACL; the other permission bits are kept. A mode such as 0644 is rejected
-    before a copy is created. Observations execute and report this copy. A
-    later replacement of source, such as a Cargo rebuild, does not change
-    either value.
+    is the kernel faccessat2 syscall for the opened inode, so a named POSIX
+    ACL counts and a path replaced after open() does not. The caller owns the
+    private copy, so the owner bits apply to later execve and to an
+    interpreter reading a script. The source was opened read-only, which
+    proves the caller can read it, and owner read and execute are set even
+    when the source granted those only through group, other, or an ACL. The
+    other permission bits are kept. A mode such as 0644 is rejected before a
+    copy is created. Observations execute and report this copy. A later
+    replacement of source, such as a Cargo rebuild, does not change either
+    value.
     """
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
@@ -597,9 +665,11 @@ def stage_executable(source, destination):
         destination.parent.mkdir(parents=True, exist_ok=True)
         if "noexec" in mount_options(destination.parent):
             raise OSError(f"{destination.parent} is on a noexec filesystem")
-        # The copy is owned by the caller. Group or other execute on the
-        # source does not let the owner execute the copy, so grant that bit.
-        mode = (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IXUSR
+        # The copy is owned by the caller. Group or other permission on the
+        # source does not let the owner read or execute the copy. A 0055
+        # script the caller can read through "other" would otherwise be
+        # staged as 0155, and the interpreter would fail with EACCES.
+        mode = (stat.S_IMODE(info.st_mode) & 0o777) | stat.S_IRUSR | stat.S_IXUSR
         dst = os.open(
             destination,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,

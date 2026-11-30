@@ -38,3 +38,9 @@ jobs:
         run: cargo build --workspace --release --locked
       - name: CLI smoke
         run: cargo test -p openquick --test cli --locked
+      - name: Install strace
+        run: sudo apt-get update && sudo apt-get install -y strace
+      - name: Offline observer
+        run: python3 scripts/test_verify_offline.py
+      - name: Offline observer as root
+        run: sudo python3 scripts/test_verify_offline.py

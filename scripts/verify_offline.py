@@ -6,11 +6,15 @@ coordination and stdout/stderr writes are accepted. A clone is accepted only
 when thread mode is on, the flags include CLONE_THREAD, CLONE_UNTRACED is
 absent, the returned thread id has its own trace, and that trace ends with
 strace's terminal record. prlimit64 is a read only when its new-limit pointer
-is NULL. Timeout and interrupt signal the tracer and its live descendants
-through pidfds; PID numbers recovered from trace files are not signaled.
+is NULL. strace runs with --kill-on-exit, so a reparented tracee dies when the
+tracer is killed. Timeout and interrupt signal the tracer and its live
+descendants through pidfds kept only after a second start-time read matches;
+PID numbers recovered from trace files are not signaled. Executables are
+staged outside the evidence directory on a filesystem that allows execution.
 Artifacts are retained.
 """
 
+import atexit
 import argparse
 import hashlib
 import json
@@ -191,11 +195,12 @@ def task_identity(pid):
 
 
 def open_verified_pidfd(pid, expected_start):
-    """Open pid and keep it only when it still has expected_start.
+    """Open pid and keep it only when a second read still shows expected_start.
 
     The check is after pidfd_open. A PID reused before the open has a different
-    starttime and the new task is not signaled. A PID that disappeared still
-    refers to the original task through the pidfd.
+    starttime and the new task is not signaled. A failed re-read, including
+    EMFILE, does not prove which task the descriptor names, so the descriptor
+    is closed and nothing is signaled.
     """
     if not isinstance(pid, int) or pid <= 1:
         return None
@@ -203,11 +208,15 @@ def open_verified_pidfd(pid, expected_start):
         fd = os.pidfd_open(pid)
     except OSError:
         return None
-    again = task_identity(pid)
-    if again is not None and again[0] != expected_start:
+    try:
+        again = task_identity(pid)
+        if again is None or again[0] != expected_start:
+            os.close(fd)
+            return None
+        return fd
+    except BaseException:
         os.close(fd)
-        return None
-    return fd
+        raise
 
 
 def pin_task(pid):
@@ -218,7 +227,11 @@ def pin_task(pid):
     fd = open_verified_pidfd(pid, identity[0])
     if fd is None:
         return None
-    return PinnedTask(fd, identity[0])
+    try:
+        return PinnedTask(fd, identity[0])
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def descendant_pidfds(root_pid, root_start):
@@ -439,25 +452,154 @@ def snapshot(root):
     return result
 
 
+def inode_allows_execute(info):
+    """Whether this process may execute the opened inode.
+
+    The check uses the owner, group and other bits the same way execve does.
+    Root may execute when any execute bit is set.
+    """
+    mode = stat.S_IMODE(info.st_mode)
+    if os.geteuid() == 0:
+        return bool(mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+    if info.st_uid == os.geteuid():
+        return bool(mode & stat.S_IXUSR)
+    groups = set(os.getgroups())
+    groups.add(os.getegid())
+    if info.st_gid in groups:
+        return bool(mode & stat.S_IXGRP)
+    return bool(mode & stat.S_IXOTH)
+
+
+def unescape_mount(text):
+    """Decode the octal escapes mountinfo uses for spaces and backslashes."""
+    result = []
+    index = 0
+    while index < len(text):
+        piece = text[index:index + 4]
+        if len(piece) == 4 and piece[0] == "\\" and all(char in "01234567" for char in piece[1:]):
+            result.append(chr(int(piece[1:], 8)))
+            index += 4
+        else:
+            result.append(text[index])
+            index += 1
+    return "".join(result)
+
+
+def mount_options(path):
+    """Mount options for the filesystem that contains path.
+
+    The longest matching mount point wins. Equal lengths keep the later line,
+    which is the mount currently covering that path.
+    """
+    location = Path(path)
+    if not location.exists():
+        location = location.parent
+    location = location.resolve()
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as error:
+        raise OSError(f"cannot read mount information: {error.strerror}") from error
+    best = None
+    best_len = -1
+    for index, line in enumerate(lines):
+        if " - " not in line:
+            continue
+        fields = line.split(" - ", 1)[0].split()
+        if len(fields) < 6:
+            continue
+        mountpoint = Path(unescape_mount(fields[4]))
+        try:
+            mountpoint = mountpoint.resolve()
+        except OSError:
+            continue
+        if mountpoint != location and mountpoint not in location.parents:
+            continue
+        length = len(mountpoint.parts)
+        if length >= best_len:
+            best_len = length
+            best = set(fields[5].split(","))
+    if best is None:
+        raise OSError(f"no mount found for {location}")
+    return best
+
+
+def within(path, parent):
+    """True when path is parent or a descendant of parent."""
+    path = Path(path).resolve()
+    parent = Path(parent).resolve()
+    return path == parent or parent in path.parents
+
+
+def staging_directory(evidence):
+    """A private directory outside evidence whose mount allows execution.
+
+    The evidence directory is often created with mktemp on /tmp. A noexec
+    mount there must not be the place from which the observed binaries run.
+    """
+    evidence = Path(evidence).resolve()
+    candidates = [Path("/var/tmp"), Path("/tmp"), Path.cwd() / "target", Path.home()]
+    errors = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError as error:
+            errors.append(f"{candidate}: {error.strerror}")
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if within(resolved, evidence):
+            errors.append(f"{resolved}: inside the evidence directory")
+            continue
+        probe = resolved if resolved.exists() else resolved.parent
+        try:
+            options = mount_options(probe)
+        except OSError as error:
+            errors.append(f"{resolved}: {error}")
+            continue
+        if "noexec" in options:
+            errors.append(f"{resolved}: noexec")
+            continue
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix="openquick-staged-", dir=resolved))
+        except OSError as error:
+            errors.append(f"{resolved}: {error.strerror}")
+    raise OSError(
+        "staged binaries need an executable filesystem outside the evidence directory; "
+        + "; ".join(errors)
+    )
+
+
 def stage_executable(source, destination):
     """Copy source once. Return the copy and the SHA-256 of the bytes copied.
 
-    Observations execute and report this copy. A later replacement of source,
-    such as a Cargo rebuild, does not change either value.
+    The source must be a regular file the caller can execute. The copy keeps
+    that file's permission bits, so a mode such as 0644 is not rewritten to
+    0755. Observations execute and report this copy. A later replacement of
+    source, such as a Cargo rebuild, does not change either value.
     """
     source = Path(source).resolve(strict=True)
-    src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    destination = Path(destination)
+    src = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(src)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"{source} is not a regular file")
+        if not inode_allows_execute(info) or not os.access(source, os.X_OK):
+            raise OSError(f"{source} is not executable")
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if "noexec" in mount_options(destination.parent):
+            raise OSError(f"{destination.parent} is on a noexec filesystem")
+        mode = stat.S_IMODE(info.st_mode) & 0o777
         dst = os.open(
             destination,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o755,
+            mode,
         )
         try:
+            os.fchmod(dst, mode)
             digest = hashlib.sha256()
             while True:
                 chunk = os.read(src, 1024 * 1024)
@@ -478,60 +620,83 @@ def stage_executable(source, destination):
     return destination, digest.hexdigest()
 
 
+def reap_unpinned(process, timeout):
+    """Kill and reap a tracer that was just spawned and has no pidfd yet.
+
+    The PID came from this Popen and has not been waited on, so it still names
+    that tracer. start_new_session made that PID the process-group leader.
+    """
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    close_pipes(process)
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def observe(strace, command, prefix, work, timeout, threads=False):
     before = snapshot(work)
     env = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC", "TMPDIR": str(work)}
     # One -q suppresses attach noise and keeps the per-task exit record. -qq
     # would drop that record and make a truncated trace look complete.
+    # --kill-on-exit asks the kernel to kill every tracee if strace is killed.
+    # A worker whose parent already exited is reparented and is no longer found
+    # by a parent-PID walk, but it is still a tracee.
     process = subprocess.Popen(
-        [strace, "-ff", "-q", "-s", "2048", "-o", str(prefix), "--", *command],
+        [strace, "-ff", "-q", "--kill-on-exit", "-s", "2048", "-o", str(prefix), "--", *command],
         cwd=work, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
     )
-    tracer = pin_task(process.pid)
-    if tracer is None:
-        try:
-            os.kill(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        close_pipes(process)
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            pass
-        raise OSError("could not pin the tracer task")
-    timed_out = False
+    tracer = None
     try:
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            # Stop the tasks before any artifact open. The tracee can create a
-            # FIFO whose name matches a trace, and a blocking open would never
-            # reach the timeout report.
-            terminate_observation(process, tracer)
-            stdout, stderr = drain_output(process, timeout)
-        prefix.with_suffix(".stdout").write_bytes(stdout)
-        prefix.with_suffix(".stderr").write_bytes(stderr)
-        traces = trace_paths(prefix)
-        report = inspect_trace(traces, threads)
-        report.update(command=command, exit_code=process.returncode, timeout=timed_out,
-                      traces=[str(path) for path in traces], work_changed=before != snapshot(work))
-        if timed_out:
-            report["violations"].append("execution timed out")
-        return report, stdout.decode(errors="replace"), stderr.decode(errors="replace")
-    except KeyboardInterrupt:
-        # strace is in its own session, so the terminal's SIGINT does not reach
-        # it. Kill and reap it before the interrupt propagates.
-        terminate_observation(process, tracer)
-        close_pipes(process)
+            tracer = pin_task(process.pid)
+        except BaseException:
+            reap_unpinned(process, timeout)
+            raise
+        if tracer is None:
+            reap_unpinned(process, timeout)
+            raise OSError("could not pin the tracer task")
+        timed_out = False
         try:
-            process.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        raise
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                # Stop the tasks before any artifact open. The tracee can create a
+                # FIFO whose name matches a trace, and a blocking open would never
+                # reach the timeout report. Killing strace then also kills a
+                # reparented tracee because of --kill-on-exit.
+                terminate_observation(process, tracer)
+                stdout, stderr = drain_output(process, timeout)
+            prefix.with_suffix(".stdout").write_bytes(stdout)
+            prefix.with_suffix(".stderr").write_bytes(stderr)
+            traces = trace_paths(prefix)
+            report = inspect_trace(traces, threads)
+            report.update(command=command, exit_code=process.returncode, timeout=timed_out,
+                          traces=[str(path) for path in traces], work_changed=before != snapshot(work))
+            if timed_out:
+                report["violations"].append("execution timed out")
+            return report, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+        except KeyboardInterrupt:
+            # strace is in its own session, so the terminal's SIGINT does not reach
+            # it. Kill and reap it before the interrupt propagates.
+            terminate_observation(process, tracer)
+            close_pipes(process)
+            try:
+                process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise
     finally:
-        os.close(tracer.fd)
+        if tracer is not None:
+            os.close(tracer.fd)
 
 
 def main():
@@ -541,8 +706,12 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--timeout", type=float, default=60)
     options = parser.parse_args()
-    if sys.platform != "linux" or not shutil.which("strace"):
+    strace = shutil.which("strace")
+    if sys.platform != "linux" or not strace:
         parser.error("Linux and strace are required; observation cannot be skipped")
+    help_text = subprocess.run([strace, "--help"], capture_output=True, text=True, check=False)
+    if "--kill-on-exit" not in help_text.stdout + help_text.stderr:
+        parser.error("strace --kill-on-exit is required so a reparented tracee dies with the tracer")
     if options.timeout <= 0:
         parser.error("--timeout must be positive")
     output = options.output_dir.resolve() if options.output_dir else Path(tempfile.mkdtemp(prefix="openquick-offline-"))
@@ -551,14 +720,14 @@ def main():
         parser.error("--output-dir must be empty to preserve existing artifacts")
     work = output / "work"
     work.mkdir()
-    staged = output / "staged"
+    staged = staging_directory(output)
+    atexit.register(shutil.rmtree, staged, True)
     binary, binary_sha256 = stage_executable(options.binary, staged / "cli")
     e2e_binary = None
     e2e_sha256 = None
     if options.e2e_binary is not None:
         e2e_binary, e2e_sha256 = stage_executable(options.e2e_binary, staged / "e2e")
     results = {}
-    strace = shutil.which("strace")
     # A real, local-only negative control proves writable opens are detected.
     control, _, _ = observe(strace, ["/bin/sh", "-c", "printf observer-control > sentinel"], output / "negative-control", work, options.timeout)
     control_ok = (control["exit_code"] == 0 and not control["timeout"] and

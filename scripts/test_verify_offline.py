@@ -611,12 +611,27 @@ class TerminationTests(unittest.TestCase):
         killpg.assert_not_called()
         process.wait.assert_not_called()
 
-    def test_observer_rejects_an_auto_reaped_tracer_before_launch(self):
-        with mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), \
-                mock.patch.object(subprocess, "Popen") as popen:
-            with self.assertRaisesRegex(ValueError, "SIGCHLD"):
-                verify_offline.observe("strace", [], Path("unused"), Path("unused"), 1)
-        popen.assert_not_called()
+    def test_observer_rejects_nondefault_sigchld_before_launch(self):
+        for handler in (signal.SIG_IGN, lambda *_: None):
+            with self.subTest(handler=handler), \
+                    mock.patch.object(signal, "getsignal", return_value=handler), \
+                    mock.patch.object(subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "SIGCHLD"):
+                    verify_offline.observe("strace", [], Path("unused"), Path("unused"), 1)
+                popen.assert_not_called()
+
+    def test_main_reinstalls_waitable_sigchld_before_spawning(self):
+        def check_disposition(*args, **kwargs):
+            install.assert_called_once_with(signal.SIGCHLD, signal.SIG_DFL)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with mock.patch.object(sys, "argv", ["verify_offline.py"]), \
+                mock.patch.object(verify_offline.shutil, "which", return_value="/bin/strace"), \
+                mock.patch.object(signal, "signal") as install, \
+                mock.patch.object(subprocess, "run", side_effect=check_disposition) as run:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                verify_offline.main()
+        run.assert_called_once()
 
     def test_second_interrupt_closes_the_pipes_after_reaping(self):
         with subprocess.Popen(
@@ -1650,6 +1665,39 @@ class ReportTests(unittest.TestCase):
 
 
 class AcceptanceCommandTests(unittest.TestCase):
+    def test_acceptance_wrapper_keeps_exact_cargo_paths(self):
+        wrapper = Path(__file__).resolve().with_name("verify_offline_acceptance.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts/verify_offline.py").write_text(
+                "import argparse, json\n"
+                "parser = argparse.ArgumentParser()\n"
+                "parser.add_argument('--binary')\n"
+                "parser.add_argument('--e2e-binary')\n"
+                "parser.add_argument('--timeout')\n"
+                "print(json.dumps(vars(parser.parse_args())))\n"
+            )
+            cargo = root / "cargo"
+            cargo.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = build ]; then\n"
+                "  name=openquick kind=bin exe='/built/release cli'\n"
+                "else\n"
+                "  name=offline_control_plane kind=test exe='/built/e2e test'\n"
+                "fi\n"
+                """printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["%s"]},"executable":"%s"}\\n' "$name" "$kind" "$exe"\n"""
+            )
+            cargo.chmod(0o700)
+            result = subprocess.run(
+                ["bash", wrapper, "--bin", "/other-cli", "--e2e-binary=/other-tests",
+                 "--timeout", "5"], cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+        self.assertEqual(json.loads(result.stdout), {
+            "binary": "/built/release cli", "e2e_binary": "/built/e2e test", "timeout": "5",
+        })
+
     def test_acceptance_block_is_fresh_and_stops_on_failure(self):
         text = Path(__file__).resolve().parents[1].joinpath("docs", "acceptance.md").read_text()
         blocks = []

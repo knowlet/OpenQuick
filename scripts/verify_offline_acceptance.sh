@@ -30,4 +30,6 @@ cargo build --workspace --release --locked --offline --message-format=json > "$a
 cli_binary=$(find_executable "$artifacts/build.jsonl" openquick bin)
 cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > "$artifacts/test.jsonl"
 e2e_binary=$(find_executable "$artifacts/test.jsonl" offline_control_plane test)
-python3 scripts/verify_offline.py --binary "$cli_binary" --e2e-binary "$e2e_binary" "$@"
+# These are deliberately last: caller-supplied argv cannot replace the
+# exact executables reported by Cargo.
+python3 scripts/verify_offline.py "$@" --binary "$cli_binary" --e2e-binary "$e2e_binary"

@@ -224,7 +224,8 @@ def stop_observation(process, timeout):
     start_new_session made this PID the process-group leader. Keep its PID
     reserved through the signal, even if it has already exited: waitid with
     WNOWAIT verifies the child without reaping it. The observer owns the child
-    and has no concurrent waiter, and does not run with SIGCHLD ignored.
+    and has no concurrent waiter. The standalone entry point installs a
+    waitable SIGCHLD disposition before spawning any subprocess.
     communicate may already have reaped it while handling KeyboardInterrupt;
     in that case do not signal a possibly reused group ID.
     """
@@ -649,8 +650,8 @@ def stage_executable(source, destination):
 
 
 def observe(strace, command, prefix, work, timeout, threads=False):
-    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-        raise ValueError("the observer requires SIGCHLD not to be ignored")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ValueError("the observer requires the default SIGCHLD disposition")
     before = snapshot(work)
     env = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC", "TMPDIR": str(work)}
     # One -q suppresses attach noise and keeps the per-task exit record. -qq
@@ -700,6 +701,9 @@ def main():
     strace = shutil.which("strace")
     if sys.platform != "linux" or not strace:
         parser.error("Linux and strace are required; observation cannot be skipped")
+    # Reinstall the default disposition, not just its handler. getsignal()
+    # cannot see native SA_NOCLDWAIT, which would otherwise auto-reap a child.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     help_text = subprocess.run([strace, "--help"], capture_output=True, text=True, check=False)
     if "--kill-on-exit" not in help_text.stdout + help_text.stderr:
         parser.error("strace --kill-on-exit is required so a reparented tracee dies with the tracer")

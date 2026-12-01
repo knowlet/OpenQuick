@@ -593,6 +593,45 @@ class TerminationTests(unittest.TestCase):
                     os.kill(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
 
+    def test_cleanup_does_not_signal_a_reaped_tracer_group(self):
+        with subprocess.Popen(["/bin/true"], start_new_session=True) as proc:
+            self.assertEqual(proc.wait(timeout=2), 0)
+            with mock.patch.object(os, "killpg") as killpg:
+                self.assertIsNone(verify_offline.stop_observation(proc, 2))
+            killpg.assert_not_called()
+
+    def test_cleanup_does_not_signal_when_tracer_ownership_is_unverified(self):
+        process = mock.Mock(pid=1234, returncode=None)
+        with mock.patch.object(os, "waitid", side_effect=ChildProcessError(
+            errno.ECHILD, "No child processes"
+        )) as waitid, mock.patch.object(os, "killpg") as killpg:
+            warning = verify_offline.stop_observation(process, 2)
+        self.assertIn("did not signal its group", warning)
+        waitid.assert_called_once_with(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        killpg.assert_not_called()
+        process.wait.assert_not_called()
+
+    def test_observer_rejects_an_auto_reaped_tracer_before_launch(self):
+        with mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "SIGCHLD"):
+                verify_offline.observe("strace", [], Path("unused"), Path("unused"), 1)
+        popen.assert_not_called()
+
+    def test_second_interrupt_closes_the_pipes_after_reaping(self):
+        with subprocess.Popen(
+            ["/bin/sleep", "60"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc:
+            with mock.patch.object(proc, "communicate", side_effect=[
+                subprocess.TimeoutExpired(proc.args, 1), KeyboardInterrupt,
+            ]):
+                with self.assertRaises(KeyboardInterrupt):
+                    verify_offline.collect_observation(proc, 1)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+
     def test_trace_open_rejects_fifo_and_symlink_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1113,6 +1152,10 @@ os._exit(0)
                 worker, parent, ppid, sid, pgrp = (
                     int(part) for part in (work / "proof").read_text(encoding="ascii").split()
                 )
+                child_deadline = time.monotonic() + 2
+                while alive(worker):
+                    self.assertLess(time.monotonic(), child_deadline)
+                    select.select([], [], [], 0.01)
                 worker_alive = alive(worker)
             finally:
                 signal.alarm(0)
@@ -1177,6 +1220,10 @@ time.sleep(120)
                 elapsed = time.monotonic() - started
                 details = (work / "descendant.pid").read_text(encoding="ascii").split()
                 pid, sid = int(details[0]), int(details[1])
+                child_deadline = time.monotonic() + 2
+                while alive(pid):
+                    self.assertLess(time.monotonic(), child_deadline)
+                    select.select([], [], [], 0.01)
                 descendant_alive = alive(pid)
             finally:
                 signal.alarm(0)
@@ -1527,18 +1574,27 @@ class ReportTests(unittest.TestCase):
 
     def test_staging_directory_skips_noexec_and_reports_when_none_remain(self):
         with tempfile.TemporaryDirectory() as directory:
-            evidence = Path(directory)
+            root = Path(directory)
+            evidence = root / "evidence"
+            evidence.mkdir()
+            first = root / "first"
+            second = root / "second"
+            first.mkdir()
+            second.mkdir()
 
             def options(path):
                 resolved = Path(path).resolve()
-                if verify_offline.within(resolved, evidence):
+                if resolved == first.resolve():
                     return {"rw", "noexec"}
-                return {"rw"}
+                if resolved == second.resolve():
+                    return {"rw"}
+                raise AssertionError(resolved)
 
-            with mock.patch.object(verify_offline, "mount_options", options):
+            with mock.patch.object(verify_offline, "staging_candidates", return_value=[first, second]), \
+                    mock.patch.object(verify_offline, "mount_options", options):
                 staged = verify_offline.staging_directory(evidence)
             try:
-                self.assertFalse(verify_offline.within(staged, evidence))
+                self.assertEqual(staged.parent, second.resolve())
             finally:
                 os.rmdir(staged)
         with mock.patch.object(verify_offline, "mount_options", return_value={"rw", "noexec"}):
@@ -1560,19 +1616,37 @@ class ReportTests(unittest.TestCase):
         )
 
 
-    def test_timeout_must_be_finite_and_positive(self):
-        for value in ("nan", "inf", "-inf", "0", "-1"):
+    def test_timeout_must_fit_a_signed_millisecond_poll(self):
+        for value in ("nan", "inf", "-inf", "0", "-1", "2147483.1", "2147484", "3000000"):
             stderr = io.StringIO()
             previous = sys.argv
             sys.argv = ["verify_offline.py", f"--timeout={value}"]
             try:
-                with contextlib.redirect_stderr(stderr):
+                with mock.patch.object(
+                    verify_offline.subprocess, "run", side_effect=AssertionError("strace started")
+                ), mock.patch.object(
+                    verify_offline.subprocess, "Popen", side_effect=AssertionError("strace started")
+                ), contextlib.redirect_stderr(stderr):
                     with self.assertRaises(SystemExit) as caught:
                         verify_offline.main()
             finally:
                 sys.argv = previous
             self.assertEqual(caught.exception.code, 2, value)
-            self.assertIn("--timeout must be finite and positive", stderr.getvalue(), value)
+            self.assertIn("at most 2147483 seconds", stderr.getvalue(), value)
+        stderr = io.StringIO()
+        previous = sys.argv
+        sys.argv = ["verify_offline.py", "--timeout=2147483"]
+        try:
+            with mock.patch.object(verify_offline.shutil, "which", return_value=None), \
+                    mock.patch.object(
+                        verify_offline.subprocess, "run", side_effect=AssertionError("strace started")
+                    ), contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as caught:
+                    verify_offline.main()
+        finally:
+            sys.argv = previous
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("Linux and strace are required", stderr.getvalue())
 
 
 class AcceptanceCommandTests(unittest.TestCase):

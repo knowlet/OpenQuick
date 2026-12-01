@@ -84,43 +84,13 @@ Baseline before adding tests: the same pinned-toolchain fmt, tests (20), Clippy 
 
 The observer includes two actual local negative controls: a shell writes a temporary sentinel, and a shell starts an extra process. Both must execute and be detected as violations. These controls and observer artifacts are the verifier's own intentional local effects; the target CLI/test runs must have zero violations. This is observation after execution, not a sandbox or a guarantee for arbitrary future code.
 
-Reproduce with a fresh output directory:
+Reproduce the same acceptance run locally with a fresh output directory from the repository root (after fetching any Cargo dependencies):
 
 ```sh
-set -e
-artifacts=$(mktemp -d)
-cargo build --workspace --release --locked --offline --message-format=json > "$artifacts/openquick-build-artifacts.jsonl"
-cli_binary=$(python3 - "$artifacts/openquick-build-artifacts.jsonl" <<'PY'
-import json
-import sys
-from pathlib import Path
-rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
-matches = [row['executable'] for row in rows
-           if row.get('reason') == 'compiler-artifact'
-           and row.get('target', {}).get('name') == 'openquick'
-           and row.get('executable')]
-if not matches:
-    raise SystemExit('cargo did not report an openquick executable')
-print(matches[-1])
-PY
-)
-cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > "$artifacts/openquick-test-artifacts.jsonl"
-e2e_binary=$(python3 - "$artifacts/openquick-test-artifacts.jsonl" <<'PY'
-import json
-import sys
-from pathlib import Path
-rows = map(json.loads, Path(sys.argv[1]).read_text().splitlines())
-print(next(row['executable'] for row in rows
-           if row.get('reason') == 'compiler-artifact'
-           and row['target']['name'] == 'offline_control_plane'
-           and row.get('executable')))
-PY
-)
-evidence=$(mktemp -d)
-python3 scripts/verify_offline.py --binary "$cli_binary" --e2e-binary "$e2e_binary" --output-dir "$evidence"
+bash scripts/verify_offline_acceptance.sh --output-dir "$(mktemp -d)"
 ```
 
-`--no-run` above only obtains the current test executable path; the observer then executes all eight tests. No credentials, service endpoint or paid API is used. Per-thread traces, stdout/stderr, binary fingerprints and `summary.json` are retained in the output directory. The observer is a local acceptance check; the existing GitHub Rust workflow automatically runs the new integration tests, but does not run the syscall observer.
+The script uses Cargo's JSON output to identify the release CLI and the offline integration-test executable. Cargo's `--no-run` only discovers the test binary; the observer then executes all eight tests. It uses no credentials, service endpoint, or paid API. Per-thread traces, stdout/stderr, binary fingerprints and `summary.json` are retained in the output directory. The GitHub Rust workflow runs the observer's Python test suite as both the runner user and root, then runs this acceptance command as the runner user against both built executables.
 
 Observed exits were exactly 0/0/1/2/2 for the five CLI paths and 0 for the integration binary. Both negative controls executed with exit 0 and were correctly rejected (six violations each). Independent review found that checking only `test result: ok.` could accept a zero-test suite; the observer now requires all eight named tests and zero failed/ignored/filtered tests. The actual zero-test core unit-test executable was rejected (observer exit 1), while the complete integration suite passed (exit 0). Syscall counts are an observed sample and can vary with scheduling/runtime; acceptance depends on behavior, not an exact count. Evidence in this Cloud workspace is under `/workspace/openquick-validation-evidence/` (`checks.json`, `mutations.json`, stress logs, `zero-suite-final/summary.json` and `observation-final-complete/summary.json`).
 
@@ -133,7 +103,7 @@ At this 2026-10-25 snapshot, the three runtime-source fingerprints matched the i
 
 ### Observer corrections
 
-The 2026-10-25 observer accepted `clone` and `clone3` whenever the flags contained `CLONE_THREAD`, including `CLONE_UNTRACED`, and never matched a successful return value to a trace file. After a timeout it signaled only the original process group and then read stdout and stderr with no deadline, so a descendant in another session could hold a pipe open and hang the run. The script now rejects `CLONE_UNTRACED` and reports every positive `clone` or `clone3` thread id that has no trace file. It runs strace with `-q` so each trace keeps its terminal exit record, and a missing record is a violation. strace also runs with `--kill-on-exit`, so a worker reparented after its parent exits dies when the tracer is killed, including one that has called `setsid` and left the tracer's process group. Timeout and keyboard interrupt use `Popen.communicate`, which reads both pipes and checks the deadline on every pass. The observer then SIGKILLs the tracer's whole process group and does one bounded wait. If the signal fails or the wait times out, it prints one warning and raises the original exception again. Output already collected is kept when a timeout's cleanup finishes. If the following drain times out, the pipes are closed and the partial stdout and stderr carried by that exception are kept. A child strace has forked but not yet attached is killed only by that group signal. A child that has left the process group is not signaled. `Popen.communicate` waits briefly on KeyboardInterrupt and can reap the tracer just before that interrupt surfaces. If that reap, or `Popen.wait`, happens before the group signal, a later `killpg` uses that numeric process-group id, which the kernel may already have reused. If group signaling is denied but direct signaling is allowed, cleanup warns and waits, and the tracer can keep running. An OSError from the cleanup wait replaces the original timeout or interrupt diagnostic. The acceptance block passes the release path reported by `cargo build --message-format=json` as `--binary`, and writes that manifest in a private temporary directory, so a build that sets `CARGO_TARGET_DIR` is the binary that is traced and hashed and a concurrent run cannot substitute its own manifest. PID numbers found in trace files are not signaled. Trace inputs and source binaries are opened with `O_NONBLOCK|O_NOFOLLOW` and must be regular files. The CLI and `--e2e-binary` must be executable by the caller. They are copied once onto an executable filesystem outside the evidence directory. Execute access is the kernel faccessat2 syscall on the opened inode, the copy keeps the source permission bits and adds owner read and execute, and those copies are executed and hashed. The acceptance block needs root or passwordless sudo so the foreign-owner staging tests can run. `summary.json` records both digests when the integration binary is set. The acceptance command creates a new evidence directory and stops on the first failure. `prlimit64` is accepted only when the new-limit pointer is `NULL`. `apps/openquick/src/main.rs` uses `args_os`, so a non-UTF-8 argument exits 2 instead of panicking, and no longer matches its initial fingerprint. The syscall counts above are the 2026-10-25 observation, not a restatement of a later run.
+The 2026-10-25 observer accepted `clone` and `clone3` whenever the flags contained `CLONE_THREAD`, including `CLONE_UNTRACED`, and never matched a successful return value to a trace file. After a timeout it signaled only the original process group and then read stdout and stderr with no deadline, so a descendant in another session could hold a pipe open and hang the run. The script now rejects `CLONE_UNTRACED` and reports every positive `clone` or `clone3` thread id that has no trace file. It runs strace with `-q` so each trace keeps its terminal exit record, and a missing record is a violation. strace also runs with `--kill-on-exit`, so a worker reparented after its parent exits dies when the tracer is killed, including one that has called `setsid` and left the tracer's process group. Timeout and keyboard interrupt use `Popen.communicate`, which reads both pipes and checks the deadline on every pass. The observer signals the tracer's group only while its tracer is still an unreaped child, then does one bounded wait. If the signal fails or the wait times out, it prints one warning and raises the original exception again. Output already collected is kept when a timeout's cleanup finishes. If the following drain times out, the pipes are closed and the partial stdout and stderr carried by that exception are kept. A child strace has forked but not yet attached is killed only by that group signal. A child that has left the process group is not signaled. Cleanup first verifies that the tracer is still its unreaped child, without reaping it. If `Popen.communicate` already reaped the tracer while handling KeyboardInterrupt, or ownership cannot be verified, cleanup does not signal the potentially reused process-group ID. If group signaling is denied but direct signaling is allowed, cleanup warns and waits, and the tracer can keep running. An OSError from the cleanup wait replaces the original timeout or interrupt diagnostic. The acceptance block passes the release path reported by `cargo build --message-format=json` as `--binary`, and writes that manifest in a private temporary directory, so a build that sets `CARGO_TARGET_DIR` is the binary that is traced and hashed and a concurrent run cannot substitute its own manifest. PID numbers found in trace files are not signaled. Trace inputs and source binaries are opened with `O_NONBLOCK|O_NOFOLLOW` and must be regular files. The CLI and `--e2e-binary` must be executable by the caller. They are copied once onto an executable filesystem outside the evidence directory. Execute access is the kernel faccessat2 syscall on the opened inode, the copy keeps the source permission bits and adds owner read and execute, and those copies are executed and hashed. The separate Python test suite needs root or passwordless sudo for the foreign-owner staging tests. `summary.json` records both digests when the integration binary is set. The acceptance command creates a new evidence directory and stops on the first failure. `prlimit64` is accepted only when the new-limit pointer is `NULL`. `apps/openquick/src/main.rs` uses `args_os`, so a non-UTF-8 argument exits 2 instead of panicking, and no longer matches its initial fingerprint. The syscall counts above are the 2026-10-25 observation, not a restatement of a later run.
 
 ### Mutation controls
 

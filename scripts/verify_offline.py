@@ -16,14 +16,16 @@ timeout or interrupt. Output already collected is kept when a timeout's
 cleanup finishes. If the following drain times out, the pipes are closed and
 the partial stdout and stderr carried by that exception are kept. A child
 that has left the group is not signaled. A child strace has forked but not
-yet attached is killed only by that group signal. If communicate reaps the
-tracer just before a KeyboardInterrupt surfaces, or Popen.wait reaps it
-before killpg, a later killpg uses that numeric process-group id, which the
-kernel may already have reused. If group signaling is denied but direct
+yet attached is killed only by that group signal. Group signaling requires
+the tracer still to be our unreaped child. If communicate already reaped it,
+cleanup deliberately skips signaling its group because the ID may have been
+reused. If group signaling is denied but direct
 signaling is allowed, cleanup warns and waits, and the tracer can keep
 running. PID numbers recovered from trace files are not signaled.
-Executables are staged outside the evidence directory on a filesystem that
-allows execution.
+`--timeout` must be finite, greater than zero, and at most 2147483 seconds
+so the poll timeout fits in a signed 32-bit millisecond count. Executables
+are staged outside the evidence directory on a filesystem that allows
+execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
 unsupported configuration. The private copy keeps the source permission bits
@@ -219,12 +221,19 @@ def close_pipes(process):
 def stop_observation(process, timeout):
     """SIGKILL the tracer's process group, then wait once.
 
-    start_new_session made this PID the process-group leader. The caller has
-    not reaped it, except where Popen.communicate already waited for a
-    KeyboardInterrupt. A child that has left the group is not signaled.
-    A failed signal or a wait that times out returns one warning. Any other
-    error from the wait propagates.
+    start_new_session made this PID the process-group leader. Keep its PID
+    reserved through the signal, even if it has already exited: waitid with
+    WNOWAIT verifies the child without reaping it. The observer owns the child
+    and has no concurrent waiter, and does not run with SIGCHLD ignored.
+    communicate may already have reaped it while handling KeyboardInterrupt;
+    in that case do not signal a possibly reused group ID.
     """
+    if process.returncode is not None:
+        return None
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except OSError as error:
+        return f"could not verify the unreaped tracer; did not signal its group: {error.strerror}"
     warning = None
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -261,8 +270,9 @@ def collect_observation(process, timeout):
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as expired:
-            close_pipes(process)
             return True, expired.stdout or b"", expired.stderr or b""
+        finally:
+            close_pipes(process)
         return True, stdout or b"", stderr or b""
     except KeyboardInterrupt:
         warning = stop_observation(process, timeout)
@@ -533,6 +543,10 @@ def within(path, parent):
     return path == parent or parent in path.parents
 
 
+def staging_candidates():
+    return [Path("/var/tmp"), Path("/tmp"), Path.cwd() / "target", Path.home()]
+
+
 def staging_directory(evidence):
     """A private directory outside evidence whose mount allows execution.
 
@@ -540,7 +554,7 @@ def staging_directory(evidence):
     mount there must not be the place from which the observed binaries run.
     """
     evidence = Path(evidence).resolve()
-    candidates = [Path("/var/tmp"), Path("/tmp"), Path.cwd() / "target", Path.home()]
+    candidates = staging_candidates()
     errors = []
     seen = set()
     for candidate in candidates:
@@ -635,6 +649,8 @@ def stage_executable(source, destination):
 
 
 def observe(strace, command, prefix, work, timeout, threads=False):
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise ValueError("the observer requires SIGCHLD not to be ignored")
     before = snapshot(work)
     env = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC", "TMPDIR": str(work)}
     # One -q suppresses attach noise and keeps the per-task exit record. -qq
@@ -669,16 +685,24 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/openquick"))
     parser.add_argument("--e2e-binary", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60,
+        help="observation deadline in seconds (finite, > 0, at most 2147483)",
+    )
     options = parser.parse_args()
+    # poll() takes a signed 32-bit millisecond timeout. 2147483 seconds fits.
+    # Reject a larger value before strace is started. communicate() would
+    # otherwise raise OverflowError after the tracer is running.
+    if not math.isfinite(options.timeout) or options.timeout <= 0 or options.timeout > 2147483:
+        parser.error("--timeout must be finite, greater than zero, and at most 2147483 seconds")
     strace = shutil.which("strace")
     if sys.platform != "linux" or not strace:
         parser.error("Linux and strace are required; observation cannot be skipped")
     help_text = subprocess.run([strace, "--help"], capture_output=True, text=True, check=False)
     if "--kill-on-exit" not in help_text.stdout + help_text.stderr:
         parser.error("strace --kill-on-exit is required so a reparented tracee dies with the tracer")
-    if not math.isfinite(options.timeout) or options.timeout <= 0:
-        parser.error("--timeout must be finite and positive")
     output = options.output_dir.resolve() if options.output_dir else Path(tempfile.mkdtemp(prefix="openquick-offline-"))
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):

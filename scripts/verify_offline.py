@@ -22,8 +22,10 @@ before killpg, a later killpg uses that numeric process-group id, which the
 kernel may already have reused. If group signaling is denied but direct
 signaling is allowed, cleanup warns and waits, and the tracer can keep
 running. PID numbers recovered from trace files are not signaled.
-Executables are staged outside the evidence directory on a filesystem that
-allows execution.
+`--timeout` must be finite, greater than zero, and at most 2147483 seconds
+so the poll timeout fits in a signed 32-bit millisecond count. Executables
+are staged outside the evidence directory on a filesystem that allows
+execution.
 Execute access is the kernel faccessat2 syscall on the opened inode. A libc
 faccessat fallback is not used, and a kernel without faccessat2 is an
 unsupported configuration. The private copy keeps the source permission bits
@@ -533,6 +535,10 @@ def within(path, parent):
     return path == parent or parent in path.parents
 
 
+def staging_candidates():
+    return [Path("/var/tmp"), Path("/tmp"), Path.cwd() / "target", Path.home()]
+
+
 def staging_directory(evidence):
     """A private directory outside evidence whose mount allows execution.
 
@@ -540,7 +546,7 @@ def staging_directory(evidence):
     mount there must not be the place from which the observed binaries run.
     """
     evidence = Path(evidence).resolve()
-    candidates = [Path("/var/tmp"), Path("/tmp"), Path.cwd() / "target", Path.home()]
+    candidates = staging_candidates()
     errors = []
     seen = set()
     for candidate in candidates:
@@ -669,16 +675,24 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/openquick"))
     parser.add_argument("--e2e-binary", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60,
+        help="observation deadline in seconds (finite, > 0, at most 2147483)",
+    )
     options = parser.parse_args()
+    # poll() takes a signed 32-bit millisecond timeout. 2147483 seconds fits.
+    # Reject a larger value before strace is started. communicate() would
+    # otherwise raise OverflowError after the tracer is running.
+    if not math.isfinite(options.timeout) or options.timeout <= 0 or options.timeout > 2147483:
+        parser.error("--timeout must be finite, greater than zero, and at most 2147483 seconds")
     strace = shutil.which("strace")
     if sys.platform != "linux" or not strace:
         parser.error("Linux and strace are required; observation cannot be skipped")
     help_text = subprocess.run([strace, "--help"], capture_output=True, text=True, check=False)
     if "--kill-on-exit" not in help_text.stdout + help_text.stderr:
         parser.error("strace --kill-on-exit is required so a reparented tracee dies with the tracer")
-    if not math.isfinite(options.timeout) or options.timeout <= 0:
-        parser.error("--timeout must be finite and positive")
     output = options.output_dir.resolve() if options.output_dir else Path(tempfile.mkdtemp(prefix="openquick-offline-"))
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):

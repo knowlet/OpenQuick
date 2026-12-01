@@ -84,43 +84,13 @@ Baseline before adding tests: the same pinned-toolchain fmt, tests (20), Clippy 
 
 The observer includes two actual local negative controls: a shell writes a temporary sentinel, and a shell starts an extra process. Both must execute and be detected as violations. These controls and observer artifacts are the verifier's own intentional local effects; the target CLI/test runs must have zero violations. This is observation after execution, not a sandbox or a guarantee for arbitrary future code.
 
-Reproduce with a fresh output directory:
+Reproduce the same acceptance run locally with a fresh output directory from the repository root (after fetching any Cargo dependencies):
 
 ```sh
-set -e
-artifacts=$(mktemp -d)
-cargo build --workspace --release --locked --offline --message-format=json > "$artifacts/openquick-build-artifacts.jsonl"
-cli_binary=$(python3 - "$artifacts/openquick-build-artifacts.jsonl" <<'PY'
-import json
-import sys
-from pathlib import Path
-rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
-matches = [row['executable'] for row in rows
-           if row.get('reason') == 'compiler-artifact'
-           and row.get('target', {}).get('name') == 'openquick'
-           and row.get('executable')]
-if not matches:
-    raise SystemExit('cargo did not report an openquick executable')
-print(matches[-1])
-PY
-)
-cargo test -p openquick --test offline_control_plane --no-run --locked --offline --message-format=json > "$artifacts/openquick-test-artifacts.jsonl"
-e2e_binary=$(python3 - "$artifacts/openquick-test-artifacts.jsonl" <<'PY'
-import json
-import sys
-from pathlib import Path
-rows = map(json.loads, Path(sys.argv[1]).read_text().splitlines())
-print(next(row['executable'] for row in rows
-           if row.get('reason') == 'compiler-artifact'
-           and row['target']['name'] == 'offline_control_plane'
-           and row.get('executable')))
-PY
-)
-evidence=$(mktemp -d)
-python3 scripts/verify_offline.py --binary "$cli_binary" --e2e-binary "$e2e_binary" --output-dir "$evidence"
+bash scripts/verify_offline_acceptance.sh --output-dir "$(mktemp -d)"
 ```
 
-`--no-run` above only obtains the current test executable path; the observer then executes all eight tests. No credentials, service endpoint or paid API is used. Per-thread traces, stdout/stderr, binary fingerprints and `summary.json` are retained in the output directory. The observer is a local acceptance check; the existing GitHub Rust workflow automatically runs the new integration tests, but does not run the syscall observer.
+The script uses Cargo's JSON output to identify the release CLI and the offline integration-test executable. Cargo's `--no-run` only discovers the test binary; the observer then executes all eight tests. It uses no credentials, service endpoint, or paid API. Per-thread traces, stdout/stderr, binary fingerprints and `summary.json` are retained in the output directory. The GitHub Rust workflow runs the observer's Python test suite as both the runner user and root, then runs this acceptance command as the runner user against both built executables.
 
 Observed exits were exactly 0/0/1/2/2 for the five CLI paths and 0 for the integration binary. Both negative controls executed with exit 0 and were correctly rejected (six violations each). Independent review found that checking only `test result: ok.` could accept a zero-test suite; the observer now requires all eight named tests and zero failed/ignored/filtered tests. The actual zero-test core unit-test executable was rejected (observer exit 1), while the complete integration suite passed (exit 0). Syscall counts are an observed sample and can vary with scheduling/runtime; acceptance depends on behavior, not an exact count. Evidence in this Cloud workspace is under `/workspace/openquick-validation-evidence/` (`checks.json`, `mutations.json`, stress logs, `zero-suite-final/summary.json` and `observation-final-complete/summary.json`).
 

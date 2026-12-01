@@ -11,9 +11,13 @@ fn scope(tenant: &str, session: &str) -> SessionScope {
 }
 
 fn request(scope: SessionScope) -> ToolRequest {
+    request_with_id(scope, "request-1")
+}
+
+fn request_with_id(scope: SessionScope, id: &str) -> ToolRequest {
     ToolRequest::new(
         scope,
-        RequestId::new("request-1").unwrap(),
+        RequestId::new(id).unwrap(),
         Identity::OnBehalfOf {
             subject: PrincipalId::new("user-1").unwrap(),
         },
@@ -272,6 +276,8 @@ fn cancelling_session_blocks_existing_and_future_work() {
     assert!(core.session_cancelled(request.scope()).unwrap());
     assert_eq!(core.begin(&request).unwrap_err(), Error::SessionCancelled);
     assert_eq!(core.submit(request.clone()), Err(Error::SessionCancelled));
+    let future = request_with_id(request.scope().clone(), "request-2");
+    assert_eq!(core.submit(future), Err(Error::SessionCancelled));
     assert_eq!(
         core.approve(&request, approver(request.scope().clone())),
         Err(Error::SessionCancelled)

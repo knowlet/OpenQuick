@@ -593,6 +593,45 @@ class TerminationTests(unittest.TestCase):
                     os.kill(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
 
+    def test_cleanup_does_not_signal_a_reaped_tracer_group(self):
+        with subprocess.Popen(["/bin/true"], start_new_session=True) as proc:
+            self.assertEqual(proc.wait(timeout=2), 0)
+            with mock.patch.object(os, "killpg") as killpg:
+                self.assertIsNone(verify_offline.stop_observation(proc, 2))
+            killpg.assert_not_called()
+
+    def test_cleanup_does_not_signal_when_tracer_ownership_is_unverified(self):
+        process = mock.Mock(pid=1234, returncode=None)
+        with mock.patch.object(os, "waitid", side_effect=ChildProcessError(
+            errno.ECHILD, "No child processes"
+        )) as waitid, mock.patch.object(os, "killpg") as killpg:
+            warning = verify_offline.stop_observation(process, 2)
+        self.assertIn("did not signal its group", warning)
+        waitid.assert_called_once_with(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        killpg.assert_not_called()
+        process.wait.assert_not_called()
+
+    def test_observer_rejects_an_auto_reaped_tracer_before_launch(self):
+        with mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "SIGCHLD"):
+                verify_offline.observe("strace", [], Path("unused"), Path("unused"), 1)
+        popen.assert_not_called()
+
+    def test_second_interrupt_closes_the_pipes_after_reaping(self):
+        with subprocess.Popen(
+            ["/bin/sleep", "60"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc:
+            with mock.patch.object(proc, "communicate", side_effect=[
+                subprocess.TimeoutExpired(proc.args, 1), KeyboardInterrupt,
+            ]):
+                with self.assertRaises(KeyboardInterrupt):
+                    verify_offline.collect_observation(proc, 1)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+
     def test_trace_open_rejects_fifo_and_symlink_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

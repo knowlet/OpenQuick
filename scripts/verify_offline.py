@@ -16,10 +16,10 @@ timeout or interrupt. Output already collected is kept when a timeout's
 cleanup finishes. If the following drain times out, the pipes are closed and
 the partial stdout and stderr carried by that exception are kept. A child
 that has left the group is not signaled. A child strace has forked but not
-yet attached is killed only by that group signal. If communicate reaps the
-tracer just before a KeyboardInterrupt surfaces, or Popen.wait reaps it
-before killpg, a later killpg uses that numeric process-group id, which the
-kernel may already have reused. If group signaling is denied but direct
+yet attached is killed only by that group signal. Group signaling requires
+the tracer still to be our unreaped child. If communicate already reaped it,
+cleanup deliberately skips signaling its group because the ID may have been
+reused. If group signaling is denied but direct
 signaling is allowed, cleanup warns and waits, and the tracer can keep
 running. PID numbers recovered from trace files are not signaled.
 `--timeout` must be finite, greater than zero, and at most 2147483 seconds
@@ -221,12 +221,19 @@ def close_pipes(process):
 def stop_observation(process, timeout):
     """SIGKILL the tracer's process group, then wait once.
 
-    start_new_session made this PID the process-group leader. The caller has
-    not reaped it, except where Popen.communicate already waited for a
-    KeyboardInterrupt. A child that has left the group is not signaled.
-    A failed signal or a wait that times out returns one warning. Any other
-    error from the wait propagates.
+    start_new_session made this PID the process-group leader. Keep its PID
+    reserved through the signal, even if it has already exited: waitid with
+    WNOWAIT verifies the child without reaping it. The observer owns the child
+    and has no concurrent waiter, and does not run with SIGCHLD ignored.
+    communicate may already have reaped it while handling KeyboardInterrupt;
+    in that case do not signal a possibly reused group ID.
     """
+    if process.returncode is not None:
+        return None
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except OSError as error:
+        return f"could not verify the unreaped tracer; did not signal its group: {error.strerror}"
     warning = None
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -263,8 +270,9 @@ def collect_observation(process, timeout):
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as expired:
-            close_pipes(process)
             return True, expired.stdout or b"", expired.stderr or b""
+        finally:
+            close_pipes(process)
         return True, stdout or b"", stderr or b""
     except KeyboardInterrupt:
         warning = stop_observation(process, timeout)
@@ -641,6 +649,8 @@ def stage_executable(source, destination):
 
 
 def observe(strace, command, prefix, work, timeout, threads=False):
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise ValueError("the observer requires SIGCHLD not to be ignored")
     before = snapshot(work)
     env = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC", "TMPDIR": str(work)}
     # One -q suppresses attach noise and keeps the per-task exit record. -qq

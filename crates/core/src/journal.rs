@@ -11,9 +11,9 @@
 //! the process. On Unix, a relative path is joined once to the working
 //! directory, and that absolute path is used for every later read, rename, and
 //! directory sync. A dangling journal symlink is followed once and a missing
-//! file is created. A link whose target ends in `/` or `/.` is rejected, and
-//! the rejected link's target is never created. Concurrent modification of its
-//! entries is not supported.
+//! file is created. A journal path or final symlink target ending in `/` or
+//! `/.` is rejected before that path's missing parents are created.
+//! Concurrent modification of journal directory entries is not supported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -125,6 +125,8 @@ pub struct JournaledControlPlane {
 impl JournaledControlPlane {
     /// Opens a new empty journal.
     ///
+    /// On Unix, a path ending in `/` or `/.` does not name a journal file.
+    ///
     /// A file that already contains bytes must be loaded with [`Self::recover`].
     /// Opening it here would apply later mutations to a blank in-memory plane
     /// and append them after history that this instance did not replay.
@@ -155,9 +157,10 @@ impl JournaledControlPlane {
     /// Other platforms pass the path through unchanged. Missing parents are
     /// created and the parent directory is canonicalized. An existing file is
     /// canonicalized. A symlink is read once and resolved against the directory
-    /// that contains it. A link whose target ends in `/` or `/.` is rejected,
-    /// and the rejected link's target is never created. A missing file is
-    /// created with the link left in place. Following a 41st link is an error.
+    /// that contains it. On Unix, a path or symlink target ending in `/` or
+    /// `/.` is rejected before that path's missing parents are created.
+    /// A missing file is created with the link left in place. Following a 41st
+    /// link is an error.
     /// A parent that is a symlink to a directory is a directory.
     /// Replay then reads that opened file. A metadata or read error is returned; it
     /// is not treated as an empty history. Permissions are changed only after
@@ -665,9 +668,9 @@ fn parent_directory(path: &Path) -> &Path {
 ///
 /// This is Unix only. A relative path is joined to the working directory
 /// before any lookup. An existing file is canonicalized. A symlink is read
-/// once and resolved against the directory that contains it. A link whose
-/// target ends in `/` or `/.` is rejected, and the rejected link's target is
-/// never created. A missing file is then created, and the link stays a link.
+/// once and resolved against the directory that contains it. A path or symlink
+/// target ending in `/` or `/.` is rejected before that path's missing parents
+/// are created. A missing file is then created, and the link stays a link.
 /// The 41st link is an error.
 /// The result is absolute. Opening, migration, rename, and the journal
 /// directory sync all use it.
@@ -682,8 +685,8 @@ fn resolve_journal_path(path: &Path) -> Result<PathBuf, JournalError> {
 }
 
 #[cfg(unix)]
-fn symlink_names_a_directory(linked: &Path) -> bool {
-    let bytes = linked.as_os_str().as_encoded_bytes();
+fn has_directory_suffix(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
     bytes.ends_with(b"/") || bytes.ends_with(b"/.")
 }
 
@@ -693,6 +696,14 @@ fn resolve_anchored(path: PathBuf, depth: u32) -> Result<PathBuf, JournalError> 
         .file_name()
         .filter(|name| *name != "." && *name != "..")
         .ok_or_else(|| JournalError::Io(io::Error::other("journal path has no file name")))?;
+    // Path components elide these suffixes, but they require a directory.
+    if has_directory_suffix(&path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "journal path names a directory",
+        )
+        .into());
+    }
     let parent = parent_directory(&path);
     ensure_directory_chain(parent)?;
     match fs::symlink_metadata(&path) {
@@ -703,7 +714,7 @@ fn resolve_anchored(path: PathBuf, depth: u32) -> Result<PathBuf, JournalError> 
                 );
             }
             let linked = fs::read_link(&path)?;
-            if symlink_names_a_directory(&linked) {
+            if has_directory_suffix(&linked) {
                 return Err(io::Error::other("journal symlink names a directory").into());
             }
             let next = if linked.is_absolute() {
@@ -978,6 +989,9 @@ pub fn decode_events(bytes: &[u8]) -> Result<Vec<JournalEvent>, JournalError> {
     Ok(events)
 }
 
+/// Applies events in order to the supplied control plane and permit map.
+///
+/// If replay fails, successfully applied earlier events are not rolled back.
 pub fn replay_events(
     core: &mut ControlPlane,
     permits: &mut PermitMap,

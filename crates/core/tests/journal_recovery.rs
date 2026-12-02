@@ -693,6 +693,40 @@ fn rejected_file_keeps_its_mode() {
 
 #[cfg(unix)]
 #[test]
+fn directory_syntax_does_not_create_a_journal_or_parents() {
+    let dir = scratch_dir("journal-directory-syntax");
+    let mut observed = Vec::new();
+    for (method, recover) in [("open", false), ("recover", true)] {
+        for (label, suffix) in [("slash", "state/"), ("dot", "state/.")] {
+            let missing_parent = dir.join(format!("{method}-{label}"));
+            let path = missing_parent.join("nested").join(suffix);
+            let result = if recover {
+                JournaledControlPlane::recover(&path).map(|_| ())
+            } else {
+                JournaledControlPlane::open(&path).map(|_| ())
+            };
+            observed.push((
+                method,
+                suffix,
+                matches!(result, Err(JournalError::Io(_))),
+                missing_parent.exists(),
+            ));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        observed,
+        [
+            ("open", "state/", true, false),
+            ("open", "state/.", true, false),
+            ("recover", "state/", true, false),
+            ("recover", "state/.", true, false),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_through_a_symlink_keeps_the_link_and_the_target() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = scratch_dir("symlink");

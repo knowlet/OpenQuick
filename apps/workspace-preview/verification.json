@@ -1,0 +1,20 @@
+[
+  {
+    "viewport": [
+      1440,
+      900
+    ],
+    "result": "pass",
+    "page_errors": [],
+    "external_page_requests": []
+  },
+  {
+    "viewport": [
+      390,
+      844
+    ],
+    "result": "pass",
+    "page_errors": [],
+    "external_page_requests": []
+  }
+]

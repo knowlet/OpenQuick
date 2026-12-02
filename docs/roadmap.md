@@ -15,10 +15,13 @@ Status checked on 2026-12-02 against [OpenQuick develop at `a4a5214`](https://gi
 
 ## Delivery tracker
 
+The [clean-room workspace UX specification](workspace-ux.md) defines what parity means for the first end-user workflow.
+
 | Priority | State | Deliverable and acceptance gate |
 | --- | --- | --- |
 | P0 · Local foundation | **Merged** | [#1](https://github.com/knowlet/OpenQuick/pull/1) landed on `develop`. Local status/demo success, gateway exits 1 on unavailable, 29 workspace tests passed in the Linux x86_64 smoke environment. See [captured output](screenshots/local-cli.txt) and [acceptance scope](acceptance.md). |
 | P0 · Restart recovery | **Draft** | [#2](https://github.com/knowlet/OpenQuick/pull/2) is not on `develop`; its visible checks were on its old stacked base. Retarget the candidate to current `develop`, verify its exact merge tree, and test process restart at each durable boundary. A persisted unknown outcome must never be silently retried, and unsupported/corrupt journals must fail explicitly. |
+| P1 · Workspace UX | **Prototype** | [Offline interaction preview](../apps/workspace-preview/README.md): chat, recent conversations, citations and activity. Preset responses and local examples only; no real identity, storage, retrieval or model. |
 | P1 · First usable workflow | **Planned** | Ship an authenticated read-only workbench for two synthetic documents and one local connector. An answer must link to the exact source passage. No results or unavailable connector must produce an honest empty/error state. Two users in different tenants must not be able to retrieve each other's document, excerpt, or citation. Before any real integration, validate identity, deny policies and credential scope. |
 | P2 · Research and repeatable flows | **Planned** | Add cited research reports, run history, and one read-only scheduled flow. After a process restart, one scheduled occurrence must produce at most one recorded result. Show partial results and operator-visible failures without fabricating success. |
 | P2 · Analytics and sharing | **Planned** | Use one synthetic tabular dataset with a saved dashboard. Totals must match a known fixture; direct links and exports must preserve tenant and row permissions, including after revocation. Evaluate existing BI integrations before building a new visualization engine. |

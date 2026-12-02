@@ -38,7 +38,7 @@ The workspace has no registry dependencies. A first build may still require down
 
 ## Roadmap and progress
 
-See [the development roadmap](docs/roadmap.md) for an AWS Quick capability comparison, current work, and acceptance criteria. The next milestone is restart-safe local state; the first end-user slice is permission-aware, read-only document Q&A with citations.
+See [the development roadmap](docs/roadmap.md) for an AWS Quick capability comparison, current work, and acceptance criteria. The next milestone is restart-safe local state; the first end-user slice is permission-aware, read-only document Q&A with citations. The [offline workspace prototype](apps/workspace-preview/README.md) is a separate UX preview with synthetic evidence and no product backend.
 
 ## Develop and verify
 

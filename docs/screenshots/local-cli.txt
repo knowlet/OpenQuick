@@ -1,0 +1,19 @@
+$ ./target/release/openquick status
+core: local in-memory control-plane model
+AgentGateway: unavailable
+IdP / credential broker: unavailable
+MicroVM workers: unavailable
+BI / QuickSight compatibility: unavailable
+durable recovery: unavailable
+
+$ ./target/release/openquick demo
+Synthetic local demo; no network requests or external writes.
+missing approval: denied
+AgentGateway integration unavailable; no tool was dispatched
+simulated unknown outcome: retry denied
+cancelled / revoked requests: admission denied
+Local state checks passed; external security acceptance remains unavailable.
+
+$ ./target/release/openquick gateway
+AgentGateway integration unavailable; no tool was dispatched
+exit status: 1 (expected)
